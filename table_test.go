@@ -1021,3 +1021,56 @@ func TestTableWithTx_DeleteAllButNewestAndQueryAfter(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []int{2, 3, 4}, fooIDs(remaining))
 }
+
+func TestNewNamedTable(t *testing.T) {
+	t.Parallel()
+
+	t.Run("data stays with the name when the row type changes", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		store := helperOpenStore(t)
+
+		before, err := NewNamedTable[IDOne](ctx, store, "records")
+		require.NoError(t, err)
+		require.NoError(t, before.Insert(ctx, IDOne{ID: "a"}))
+
+		after, err := NewNamedTable[IDTwo](ctx, store, "records")
+		require.NoError(t, err)
+		rows, err := after.All(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, []IDTwo{{ID: "a"}}, rows, "a table opened by name should see rows written through another type")
+		assert.Equal(t, "records", after.Name)
+	})
+
+	t.Run("NewTable names the table after the type", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		store := helperOpenStore(t)
+
+		named, err := NewNamedTable[IDOne](ctx, store, "nosqlite_idone")
+		require.NoError(t, err)
+		require.NoError(t, named.Insert(ctx, IDOne{ID: "a"}))
+
+		derived, err := NewTable[IDOne](ctx, store)
+		require.NoError(t, err)
+		count, err := derived.Count(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, uint64(1), count, "NewTable should open the table NewNamedTable created under the derived name")
+	})
+
+	for name, tableName := range map[string]string{
+		"empty":            "",
+		"leading digit":    "1records",
+		"backtick":         "records`; DROP TABLE x; --",
+		"dot":              "main.records",
+		"space":            "my records",
+		"hyphen":           "my-records",
+		"non-ascii letter": "récords",
+	} {
+		t.Run("rejects "+name, func(t *testing.T) {
+			t.Parallel()
+			_, err := NewNamedTable[IDOne](context.Background(), helperOpenStore(t), tableName)
+			require.ErrorIs(t, err, ErrInvalidTableName)
+		})
+	}
+}
