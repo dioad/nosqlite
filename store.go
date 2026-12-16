@@ -15,6 +15,10 @@ import (
 // It manages the database connection and provides methods for starting transactions and managing tables.
 type Store struct {
 	db *sql.DB
+
+	// skipTableMigration is set by WithoutTableMigration. It is a "skip"
+	// flag so that migrating, the safe behaviour, is the zero value.
+	skipTableMigration bool
 }
 
 // Transaction represents an active database transaction.
@@ -49,6 +53,8 @@ type storeConfig struct {
 	busyTimeout       time.Duration
 	synchronous       SynchronousMode
 	walAutoCheckpoint *int
+
+	skipTableMigration bool
 }
 
 func newStoreConfig(opts []Option) storeConfig {
@@ -63,8 +69,9 @@ func newStoreConfig(opts []Option) storeConfig {
 	return cfg
 }
 
-// Option configures tunable pragma values for a Store created by NewStore or
-// NewStoreWithDB. busy_timeout, synchronous, and wal_autocheckpoint are
+// Option configures a Store created by NewStore or NewStoreWithDB: its
+// tunable pragma values, and whether NewTable migrates older tables (see
+// WithoutTableMigration). busy_timeout, synchronous, and wal_autocheckpoint are
 // configurable - journal_mode and the transaction locking mode are fixed
 // (see fixedDSNParams) because they are load-bearing for correctness under
 // concurrent access, not a performance preference.
@@ -102,6 +109,18 @@ func WithSynchronous(mode SynchronousMode) Option {
 // the WAL, or it will grow unbounded.
 func WithWALAutoCheckpoint(pages int) Option {
 	return func(c *storeConfig) { c.walAutoCheckpoint = &pages }
+}
+
+// WithoutTableMigration stops NewTable from automatically migrating a table
+// created by an earlier version of nosqlite to the current schema (see
+// Table.Migrate). Such a table keeps working, but its rowids may be reused
+// after the newest row is deleted, and renumbered by VACUUM, which can make
+// QueryAfter skip rows. Use it when migrating on open is undesirable, for
+// example on a large table where the one-off copy should be scheduled, and
+// call Table.Migrate later. Tables NewTable creates always get the current
+// schema.
+func WithoutTableMigration() Option {
+	return func(c *storeConfig) { c.skipTableMigration = true }
 }
 
 // fixedDSNParams are applied via DSN query parameters (rather than a PRAGMA
@@ -222,7 +241,7 @@ func newStoreWithDB(ctx context.Context, db *sql.DB, cfg storeConfig) (*Store, e
 		}
 	}
 
-	return &Store{db: db}, nil
+	return &Store{db: db, skipTableMigration: cfg.skipTableMigration}, nil
 }
 
 // Ping verifies the connection to the database is still alive, giving up when

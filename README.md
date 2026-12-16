@@ -151,9 +151,32 @@ single statement however many rows it removes:
 deleted, err := events.DeleteAllButNewest(ctx, 10_000)
 ```
 
-Both are also available on a `TableWithTx`. Rowids are a stable cursor only
-while the row holding the highest rowid is never deleted (SQLite may reuse it)
-and `VACUUM` is not run, since these tables have no `INTEGER PRIMARY KEY`.
+Both are also available on a `TableWithTx`. Insertion order is the table's
+`rowid INTEGER PRIMARY KEY AUTOINCREMENT` column, which SQLite never reuses or
+renumbers, so a saved cursor stays valid across deletes and `VACUUM`.
+
+## Schema Migration
+
+Tables created by earlier versions of nosqlite have no `AUTOINCREMENT` rowid,
+so SQLite may reuse the rowid of a deleted newest row, and `VACUUM` may
+renumber rows. `NewTable` migrates such a table automatically the first time
+it opens it. It rebuilds the table in a single transaction, keeping every row's
+rowid and recreating its indexes and triggers; views on the table keep working.
+On a large table this holds the write lock while the rows are copied. On a
+read-only database (`mode=ro`, or a replica) the table is left unmigrated.
+
+To schedule that copy yourself, opt out when opening the store and call
+`Migrate` later:
+
+```go
+store, err := nosqlite.NewStore(ctx, "events.db", nosqlite.WithoutTableMigration())
+// ...
+events, err := nosqlite.NewTable[Event](ctx, store)
+// ... later, at a convenient time:
+migrated, err := events.Migrate(ctx)
+```
+
+An unmigrated table keeps working, without the rowid guarantees above.
 
 ## License
 

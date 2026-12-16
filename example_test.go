@@ -202,3 +202,79 @@ func runQueryAfterExample() (err error) {
 
 	return nil
 }
+
+// exampleLegacyEvent is the document type used by ExampleTable_Migrate.
+type exampleLegacyEvent struct {
+	Seq int `json:"seq"`
+}
+
+// ExampleTable_Migrate demonstrates opting out of automatic migration with
+// WithoutTableMigration and migrating a table from an earlier nosqlite
+// version later, as described in the README's Schema Migration section.
+func ExampleTable_Migrate() {
+	if err := runMigrateExample(); err != nil {
+		log.Fatal(err)
+	}
+	// Output:
+	// migrated: true
+	// migrated again: false
+}
+
+// runMigrateExample holds ExampleTable_Migrate's logic so its defers run on
+// every path; see runExample.
+func runMigrateExample() (err error) {
+	dir, err := os.MkdirTemp("", "nosqlite-example")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rerr := os.RemoveAll(dir); rerr != nil && err == nil {
+			err = rerr
+		}
+	}()
+
+	ctx := context.Background()
+
+	store, err := nosqlite.NewStore(ctx, filepath.Join(dir, "events.db"), nosqlite.WithoutTableMigration())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+
+	// Stand in for a table written by an earlier nosqlite version, which
+	// used this schema.
+	tx, err := store.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "CREATE TABLE `nosqlite_test_examplelegacyevent` (data jsonb)"); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	events, err := nosqlite.NewTable[exampleLegacyEvent](ctx, store)
+	if err != nil {
+		return err
+	}
+
+	migrated, err := events.Migrate(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Println("migrated:", migrated)
+
+	migrated, err = events.Migrate(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Println("migrated again:", migrated)
+
+	return nil
+}

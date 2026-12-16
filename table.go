@@ -340,7 +340,10 @@ func tableName[T any]() string {
 }
 
 // NewTable creates a new Table with the given type T.
-// It automatically creates the table in the database if it doesn't exist.
+// It automatically creates the table in the database if it doesn't exist,
+// and migrates a table created by an earlier version of nosqlite to the
+// current schema unless the Store was opened with WithoutTableMigration (see
+// Table.Migrate).
 func NewTable[T any](ctx context.Context, store *Store) (*Table[T], error) {
 	table := &Table[T]{
 		store: store,
@@ -350,6 +353,14 @@ func NewTable[T any](ctx context.Context, store *Store) (*Table[T], error) {
 	err := table.CreateTable(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	// A read-only database (a replica, or mode=ro) cannot be migrated, but
+	// its legacy table can still be read, so it is left as it is.
+	if !store.skipTableMigration {
+		if _, err := table.Migrate(ctx); err != nil && !isReadOnly(err) {
+			return nil, err
+		}
 	}
 
 	return table, nil
@@ -399,7 +410,7 @@ func (n *Table[T]) CreateTable(ctx context.Context) error {
 }
 
 func (n *Table[T]) createTableWithName(ctx context.Context, tableName string) error {
-	createStatement := fmt.Sprintf("CREATE TABLE IF NOT EXISTS `%s` (data jsonb)", tableName)
+	createStatement := fmt.Sprintf(createTableSQL, tableName)
 	_, err := n.store.db.ExecContext(ctx, createStatement)
 
 	return err
@@ -517,11 +528,11 @@ func (n *Table[T]) DeleteAllButNewest(ctx context.Context, keep uint64) (int64, 
 // Unlike QueryManyWithPagination's offset, this cursor is stable while rows
 // are appended and older rows are deleted: no row is skipped or repeated.
 //
-// Rowids are SQLite's implicit row identifiers, which have two limits worth
-// knowing. After the row holding the highest rowid is deleted (by any delete,
-// including DeleteAllButNewest(ctx, 0)), the next insert may reuse that rowid,
-// behind a caller's saved cursor. And VACUUM may renumber rows, because these
-// tables have no INTEGER PRIMARY KEY.
+// The cursor is the table's AUTOINCREMENT rowid, which SQLite never reuses or
+// renumbers. A table created by an earlier version of nosqlite and left
+// unmigrated (see WithoutTableMigration and Migrate) lacks that guarantee:
+// after any delete of its highest-rowid row, the next insert reuses that
+// rowid, behind a saved cursor, and VACUUM may renumber its rows.
 //
 //nolint:nonamedreturns // err must be named so the deferred rows.Close() can reach the caller.
 func (n *Table[T]) QueryAfter(ctx context.Context, clause Clause, afterRowID int64, limit uint64) (results []T, lastRowID int64, err error) {
