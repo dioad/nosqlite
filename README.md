@@ -13,7 +13,8 @@ documents while still benefiting from SQLite's performance, reliability, and ind
 - **Rich Querying**: Fluent API for complex queries (Equal, In, Between, Contains, etc.).
 - **Indexing**: Easily create indexes on JSON fields for fast lookups.
 - **Transactions**: Full support for ACID transactions.
-- **Pagination**: Built-in support for `Limit` and `Offset`.
+- **Pagination**: Built-in support for `Limit` and `Offset`, plus stable cursor paging in insertion order.
+- **Retention**: Delete all but the newest N rows in one statement.
 
 ## Installation
 
@@ -107,6 +108,8 @@ func main() {
 - `Contains(field, value)`
 - `ContainsAll(field, values...)`
 - `ContainsAny(field, values...)`
+- `IsNull(field)`: the field is absent or JSON `null`
+- `IsNotNull(field)`: the field is present and not `null`
 
 Combine them using `And(...)` and `Or(...)`:
 
@@ -119,6 +122,38 @@ clause := nosqlite.Or(
     ),
 )
 ```
+
+## Cursor Paging and Retention
+
+Offset paging can skip or repeat rows when the table is appended to or trimmed
+between pages. `QueryAfter` pages by SQLite rowid (insertion order) instead,
+returning the cursor to pass for the next page:
+
+```go
+var cursor int64
+for {
+    page, last, err := events.QueryAfter(ctx, nosqlite.All(), cursor, 100)
+    if err != nil {
+        log.Fatal(err)
+    }
+    if len(page) == 0 {
+        break
+    }
+    // process page...
+    cursor = last
+}
+```
+
+`DeleteAllButNewest` keeps only the newest N rows by insertion order, using a
+single statement however many rows it removes:
+
+```go
+deleted, err := events.DeleteAllButNewest(ctx, 10_000)
+```
+
+Both are also available on a `TableWithTx`. Rowids are a stable cursor only
+while the row holding the highest rowid is never deleted (SQLite may reuse it)
+and `VACUUM` is not run, since these tables have no `INTEGER PRIMARY KEY`.
 
 ## License
 
