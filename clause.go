@@ -226,6 +226,53 @@ func Like(field string, value string) Clause {
 	return newCondition(field, value, likeOperator)
 }
 
+type nullCondition struct {
+	Field        string
+	negate       bool
+	fieldExpr    string
+	fieldLiteral bool
+}
+
+func (c *nullCondition) Clause() string {
+	if c.negate {
+		return fmt.Sprintf("(%s IS NOT NULL)", c.fieldExpr)
+	}
+	return fmt.Sprintf("(%s IS NULL)", c.fieldExpr)
+}
+
+func (c *nullCondition) Values() []any {
+	if c.fieldLiteral {
+		return []any{}
+	}
+	return []any{c.Field}
+}
+
+func (c *nullCondition) And(cl Clause) Clause {
+	return And(c, cl)
+}
+
+func (c *nullCondition) Or(cl Clause) Clause {
+	return Or(c, cl)
+}
+
+func newNullCondition(field string, negate bool) Clause {
+	expr, literal := jsonField(field)
+	return &nullCondition{Field: field, negate: negate, fieldExpr: expr, fieldLiteral: literal}
+}
+
+// IsNull returns a Clause that matches documents where field is absent or
+// holds a JSON null. SQLite's ->> operator yields SQL NULL in both cases, so
+// the two are indistinguishable to this clause.
+func IsNull(field string) Clause {
+	return newNullCondition(field, false)
+}
+
+// IsNotNull returns a Clause that matches documents where field is present
+// and holds a non-null JSON value. It is the exact complement of IsNull.
+func IsNotNull(field string) Clause {
+	return newNullCondition(field, true)
+}
+
 type inCondition struct {
 	Field        string
 	values       []any

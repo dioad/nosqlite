@@ -1,9 +1,12 @@
 package nosqlite
 
 import (
+	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestInClause(t *testing.T) {
@@ -286,6 +289,93 @@ func TestClause_NonConformingField(t *testing.T) {
 				"a non-conforming field must never be interpolated into the SQL text")
 			assert.Contains(t, tt.condition.Values(), badField,
 				"a non-conforming field must instead be bound as a parameter")
+		})
+	}
+}
+
+type nullable struct {
+	Topic *string `json:"topic"`
+	Type  string  `json:"type,omitzero"`
+	Tag   string  `json:"tag,omitzero"`
+}
+
+func helperNullableTable(ctx context.Context, t *testing.T, store *Store) *Table[nullable] {
+	t.Helper()
+
+	table := helperTable[nullable](ctx, t, store)
+
+	topic := "orders"
+	for _, row := range []nullable{
+		{Topic: &topic, Type: "a", Tag: "has-topic"},
+		{Topic: nil, Type: "orders", Tag: "null-topic"},
+		{Type: "orders", Tag: "null-topic-2"},
+		{Type: "other", Tag: "null-other"},
+	} {
+		require.NoError(t, table.Insert(ctx, row))
+	}
+	// Insert a document with no "topic" key at all, which the struct cannot
+	// express because Topic has no omitempty.
+	insert := fmt.Sprintf("INSERT INTO `%s` (data) VALUES (?)", table.Name) // #nosec G201 -- table.Name is derived from the Go type name
+	_, err := store.db.ExecContext(ctx, insert, `{"type":"orders","tag":"absent-topic"}`)
+	require.NoError(t, err)
+
+	return table
+}
+
+func tags(rows []nullable) []string {
+	out := make([]string, len(rows))
+	for i, r := range rows {
+		out[i] = r.Tag
+	}
+
+	return out
+}
+
+func TestIsNull(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	t.Cleanup(func() { helperCloseStore(t, store) })
+	table := helperNullableTable(ctx, t, store)
+
+	tests := []struct {
+		name   string
+		clause Clause
+		want   []string
+	}{
+		{
+			name:   "IsNull matches JSON null and absent fields",
+			clause: IsNull("$.topic"),
+			want:   []string{"null-topic", "null-topic-2", "null-other", "absent-topic"},
+		},
+		{
+			name:   "IsNotNull matches only present non-null fields",
+			clause: IsNotNull("$.topic"),
+			want:   []string{"has-topic"},
+		},
+		{
+			name: "IsNull composes with Equal inside Or",
+			clause: Or(
+				Equal("$.topic", "orders"),
+				And(IsNull("$.topic"), Equal("$.type", "orders")),
+			),
+			want: []string{"has-topic", "null-topic", "null-topic-2", "absent-topic"},
+		},
+		{
+			name:   "IsNull with a bound field path keeps placeholder order",
+			clause: And(IsNull(`$."topic"`), Equal(`$."type"`, "other")),
+			want:   []string{"null-other"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := table.QueryMany(ctx, tt.clause)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, tags(got))
 		})
 	}
 }

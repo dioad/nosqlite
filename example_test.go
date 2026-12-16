@@ -108,3 +108,173 @@ func ExampleAnd() {
 	// Output:
 	// ((data->>'status' = ?) OR ((data->>'status' = ?) AND (data->>'priority' > ?)))
 }
+
+// ExampleIsNull demonstrates matching a field that is absent or null
+// alongside an ordinary comparison, as described in the README's Querying
+// API section.
+func ExampleIsNull() {
+	clause := nosqlite.Or(
+		nosqlite.Equal("topic", "orders"),
+		nosqlite.And(nosqlite.IsNull("topic"), nosqlite.Equal("type", "orders")),
+	)
+
+	fmt.Println(clause.Clause())
+	// Output:
+	// ((data->>'topic' = ?) OR ((data->>'topic' IS NULL) AND (data->>'type' = ?)))
+}
+
+// exampleEvent is the document type used by ExampleTable_QueryAfter.
+type exampleEvent struct {
+	Seq int `json:"seq"`
+}
+
+// ExampleTable_QueryAfter demonstrates count-based retention with
+// DeleteAllButNewest followed by cursor paging with QueryAfter, as described
+// in the README's Cursor Paging and Retention section.
+func ExampleTable_QueryAfter() {
+	if err := runQueryAfterExample(); err != nil {
+		log.Fatal(err)
+	}
+	// Output:
+	// deleted 2
+	// page [3 4]
+	// page [5]
+}
+
+// runQueryAfterExample holds ExampleTable_QueryAfter's logic so its defers
+// run on every path; see runExample.
+func runQueryAfterExample() (err error) {
+	dir, err := os.MkdirTemp("", "nosqlite-example")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rerr := os.RemoveAll(dir); rerr != nil && err == nil {
+			err = rerr
+		}
+	}()
+
+	ctx := context.Background()
+
+	store, err := nosqlite.NewStore(ctx, filepath.Join(dir, "events.db"))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+
+	events, err := nosqlite.NewTable[exampleEvent](ctx, store)
+	if err != nil {
+		return err
+	}
+
+	for seq := 1; seq <= 5; seq++ {
+		if err := events.Insert(ctx, exampleEvent{Seq: seq}); err != nil {
+			return err
+		}
+	}
+
+	deleted, err := events.DeleteAllButNewest(ctx, 3)
+	if err != nil {
+		return err
+	}
+	fmt.Println("deleted", deleted)
+
+	var cursor int64
+	for {
+		page, last, err := events.QueryAfter(ctx, nosqlite.All(), cursor, 2)
+		if err != nil {
+			return err
+		}
+		if len(page) == 0 {
+			break
+		}
+		seqs := make([]int, len(page))
+		for i, e := range page {
+			seqs[i] = e.Seq
+		}
+		fmt.Println("page", seqs)
+		cursor = last
+	}
+
+	return nil
+}
+
+// exampleLegacyEvent is the document type used by ExampleTable_Migrate.
+type exampleLegacyEvent struct {
+	Seq int `json:"seq"`
+}
+
+// ExampleTable_Migrate demonstrates opting out of automatic migration with
+// WithoutTableMigration and migrating a table from an earlier nosqlite
+// version later, as described in the README's Schema Migration section.
+func ExampleTable_Migrate() {
+	if err := runMigrateExample(); err != nil {
+		log.Fatal(err)
+	}
+	// Output:
+	// migrated: true
+	// migrated again: false
+}
+
+// runMigrateExample holds ExampleTable_Migrate's logic so its defers run on
+// every path; see runExample.
+func runMigrateExample() (err error) {
+	dir, err := os.MkdirTemp("", "nosqlite-example")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rerr := os.RemoveAll(dir); rerr != nil && err == nil {
+			err = rerr
+		}
+	}()
+
+	ctx := context.Background()
+
+	store, err := nosqlite.NewStore(ctx, filepath.Join(dir, "events.db"), nosqlite.WithoutTableMigration())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+
+	// Stand in for a table written by an earlier nosqlite version, which
+	// used this schema.
+	tx, err := store.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, "CREATE TABLE `nosqlite_test_examplelegacyevent` (data jsonb)"); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	events, err := nosqlite.NewTable[exampleLegacyEvent](ctx, store)
+	if err != nil {
+		return err
+	}
+
+	migrated, err := events.Migrate(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Println("migrated:", migrated)
+
+	migrated, err = events.Migrate(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Println("migrated again:", migrated)
+
+	return nil
+}

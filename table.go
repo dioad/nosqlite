@@ -44,6 +44,69 @@ func paginationQuery(tableName, clauseSQL string, limit, offset uint64) string {
 	return query
 }
 
+// deleteAllButNewestQuery builds the DELETE statement shared by Table and
+// TableWithTx's DeleteAllButNewest. Its single parameter is the number of
+// rows to keep.
+//
+// The subquery finds the rowid of the newest row that should be deleted (the
+// keep-th row counting back from the newest), and everything at or below it
+// goes. When the table holds keep rows or fewer, the subquery returns NULL,
+// "rowid <= NULL" is never true, and nothing is deleted. This binds one
+// parameter regardless of table size, unlike deleting by an In clause, which
+// fails past SQLite's bound-variable limit.
+func deleteAllButNewestQuery(tableName string) string {
+	// #nosec G201 -- tableName is derived from the Go type name via tableName[T]()
+	return fmt.Sprintf(
+		"DELETE FROM `%[1]s` WHERE rowid <= (SELECT rowid FROM `%[1]s` ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
+		tableName,
+	)
+}
+
+// queryAfterQuery builds the SELECT statement shared by Table and
+// TableWithTx's QueryAfter. Its first parameter is the rowid cursor, followed
+// by clauseSQL's own values.
+func queryAfterQuery(tableName, clauseSQL string, limit uint64) string {
+	// #nosec G201 -- tableName is derived from the Go type name via
+	// tableName[T](); clauseSQL comes from clause.Clause(), which embeds only
+	// "?" placeholders and validated field-path literals
+	query := fmt.Sprintf("SELECT rowid, data FROM `%s` WHERE rowid > ? AND %s ORDER BY rowid", tableName, clauseSQL)
+	if limit > 0 {
+		query += fmt.Sprintf(" LIMIT %d", limit)
+	}
+
+	return query
+}
+
+// scanRowIDRows decodes (rowid, data) rows into values of T, returning them
+// along with the rowid of the last row read, or afterRowID if there were
+// none, so the caller's cursor never moves backwards.
+func scanRowIDRows[T any](rows *sql.Rows, afterRowID int64) ([]T, int64, error) {
+	results := make([]T, 0)
+	lastRowID := afterRowID
+
+	for rows.Next() {
+		var (
+			rowID int64
+			data  string
+		)
+		if err := rows.Scan(&rowID, &data); err != nil {
+			return nil, afterRowID, fmt.Errorf("failed to scan row: %w", err)
+		}
+		var result T
+		if err := json.Unmarshal([]byte(data), &result); err != nil {
+			return nil, afterRowID, fmt.Errorf("failed to unmarshal data: %w", err)
+		}
+		results = append(results, result)
+		lastRowID = rowID
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, afterRowID, fmt.Errorf("error during row iteration: %w", err)
+	}
+
+	return results, lastRowID, nil
+}
+
 // TableWithTx represents a table within the scope of a transaction.
 type TableWithTx[T any] struct {
 	tx   *Transaction
@@ -211,6 +274,42 @@ func (t *TableWithTx[T]) Delete(ctx context.Context, clause Clause) (int64, erro
 	return rowsAffected, nil
 }
 
+// DeleteAllButNewest removes every row except the newest keep rows, by
+// insertion order, within the transaction. See Table.DeleteAllButNewest.
+func (t *TableWithTx[T]) DeleteAllButNewest(ctx context.Context, keep uint64) (int64, error) {
+	result, err := t.tx.Exec(ctx, deleteAllButNewestQuery(t.name), keep)
+	if err != nil {
+		return 0, fmt.Errorf("failed to delete data: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected, nil
+}
+
+// QueryAfter returns up to limit rows matching clause whose rowid is greater
+// than afterRowID, in insertion order, within the transaction. See
+// Table.QueryAfter.
+//
+//nolint:nonamedreturns // err must be named so the deferred rows.Close() can reach the caller.
+func (t *TableWithTx[T]) QueryAfter(ctx context.Context, clause Clause, afterRowID int64, limit uint64) (results []T, lastRowID int64, err error) {
+	params := append([]any{afterRowID}, clause.Values()...)
+	rows, err := t.tx.Query(ctx, queryAfterQuery(t.name, clause.Clause(), limit), params...)
+	if err != nil {
+		return nil, afterRowID, fmt.Errorf("query execution failed: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+
+	return scanRowIDRows[T](rows, afterRowID)
+}
+
 // Count returns the number of items in the table within the transaction.
 func (t *TableWithTx[T]) Count(ctx context.Context) (uint64, error) {
 	var c uint64
@@ -241,7 +340,10 @@ func tableName[T any]() string {
 }
 
 // NewTable creates a new Table with the given type T.
-// It automatically creates the table in the database if it doesn't exist.
+// It automatically creates the table in the database if it doesn't exist,
+// and migrates a table created by an earlier version of nosqlite to the
+// current schema unless the Store was opened with WithoutTableMigration (see
+// Table.Migrate).
 func NewTable[T any](ctx context.Context, store *Store) (*Table[T], error) {
 	table := &Table[T]{
 		store: store,
@@ -251,6 +353,14 @@ func NewTable[T any](ctx context.Context, store *Store) (*Table[T], error) {
 	err := table.CreateTable(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	// A read-only database (a replica, or mode=ro) cannot be migrated, but
+	// its legacy table can still be read, so it is left as it is.
+	if !store.skipTableMigration {
+		if _, err := table.Migrate(ctx); err != nil && !isReadOnly(err) {
+			return nil, err
+		}
 	}
 
 	return table, nil
@@ -300,7 +410,7 @@ func (n *Table[T]) CreateTable(ctx context.Context) error {
 }
 
 func (n *Table[T]) createTableWithName(ctx context.Context, tableName string) error {
-	createStatement := fmt.Sprintf("CREATE TABLE IF NOT EXISTS `%s` (data jsonb)", tableName)
+	createStatement := fmt.Sprintf(createTableSQL, tableName)
 	_, err := n.store.db.ExecContext(ctx, createStatement)
 
 	return err
@@ -386,6 +496,58 @@ func (n *Table[T]) Delete(ctx context.Context, clause Clause) (int64, error) {
 	}
 
 	return rowsAffected, nil
+}
+
+// DeleteAllButNewest removes every row except the newest keep rows, by
+// insertion order (rowid), and returns the number of rows deleted. It is
+// intended for count-based retention. A keep of 0 deletes every row.
+//
+// It runs as a single statement with one bound parameter, so it works on
+// tables of any size and does not rely on any JSON field being unique.
+func (n *Table[T]) DeleteAllButNewest(ctx context.Context, keep uint64) (int64, error) {
+	result, err := n.store.db.ExecContext(ctx, deleteAllButNewestQuery(n.Name), keep)
+	if err != nil {
+		return 0, fmt.Errorf("failed to delete data: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+
+	return rowsAffected, nil
+}
+
+// QueryAfter returns up to limit rows matching clause whose rowid is greater
+// than afterRowID, in insertion order. A limit of 0 returns every such row.
+//
+// lastRowID is the rowid of the last row returned, to pass as afterRowID for
+// the next page. When no rows are returned, lastRowID equals afterRowID, so a
+// caller polling for new rows keeps its place. Start from an afterRowID of 0.
+//
+// Unlike QueryManyWithPagination's offset, this cursor is stable while rows
+// are appended and older rows are deleted: no row is skipped or repeated.
+//
+// The cursor is the table's AUTOINCREMENT rowid, which SQLite never reuses or
+// renumbers. A table created by an earlier version of nosqlite and left
+// unmigrated (see WithoutTableMigration and Migrate) lacks that guarantee:
+// after any delete of its highest-rowid row, the next insert reuses that
+// rowid, behind a saved cursor, and VACUUM may renumber its rows.
+//
+//nolint:nonamedreturns // err must be named so the deferred rows.Close() can reach the caller.
+func (n *Table[T]) QueryAfter(ctx context.Context, clause Clause, afterRowID int64, limit uint64) (results []T, lastRowID int64, err error) {
+	params := append([]any{afterRowID}, clause.Values()...)
+	rows, err := n.store.db.QueryContext(ctx, queryAfterQuery(n.Name, clause.Clause(), limit), params...)
+	if err != nil {
+		return nil, afterRowID, fmt.Errorf("query execution failed: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+
+	return scanRowIDRows[T](rows, afterRowID)
 }
 
 // Insert adds a new item to the table.

@@ -13,7 +13,8 @@ documents while still benefiting from SQLite's performance, reliability, and ind
 - **Rich Querying**: Fluent API for complex queries (Equal, In, Between, Contains, etc.).
 - **Indexing**: Easily create indexes on JSON fields for fast lookups.
 - **Transactions**: Full support for ACID transactions.
-- **Pagination**: Built-in support for `Limit` and `Offset`.
+- **Pagination**: Built-in support for `Limit` and `Offset`, plus stable cursor paging in insertion order.
+- **Retention**: Delete all but the newest N rows in one statement.
 
 ## Installation
 
@@ -107,6 +108,8 @@ func main() {
 - `Contains(field, value)`
 - `ContainsAll(field, values...)`
 - `ContainsAny(field, values...)`
+- `IsNull(field)`: the field is absent or JSON `null`
+- `IsNotNull(field)`: the field is present and not `null`
 
 Combine them using `And(...)` and `Or(...)`:
 
@@ -119,6 +122,61 @@ clause := nosqlite.Or(
     ),
 )
 ```
+
+## Cursor Paging and Retention
+
+Offset paging can skip or repeat rows when the table is appended to or trimmed
+between pages. `QueryAfter` pages by SQLite rowid (insertion order) instead,
+returning the cursor to pass for the next page:
+
+```go
+var cursor int64
+for {
+    page, last, err := events.QueryAfter(ctx, nosqlite.All(), cursor, 100)
+    if err != nil {
+        log.Fatal(err)
+    }
+    if len(page) == 0 {
+        break
+    }
+    // process page...
+    cursor = last
+}
+```
+
+`DeleteAllButNewest` keeps only the newest N rows by insertion order, using a
+single statement however many rows it removes:
+
+```go
+deleted, err := events.DeleteAllButNewest(ctx, 10_000)
+```
+
+Both are also available on a `TableWithTx`. Insertion order is the table's
+`rowid INTEGER PRIMARY KEY AUTOINCREMENT` column, which SQLite never reuses or
+renumbers, so a saved cursor stays valid across deletes and `VACUUM`.
+
+## Schema Migration
+
+Tables created by earlier versions of nosqlite have no `AUTOINCREMENT` rowid,
+so SQLite may reuse the rowid of a deleted newest row, and `VACUUM` may
+renumber rows. `NewTable` migrates such a table automatically the first time
+it opens it. It rebuilds the table in a single transaction, keeping every row's
+rowid and recreating its indexes and triggers; views on the table keep working.
+On a large table this holds the write lock while the rows are copied. On a
+read-only database (`mode=ro`, or a replica) the table is left unmigrated.
+
+To schedule that copy yourself, opt out when opening the store and call
+`Migrate` later:
+
+```go
+store, err := nosqlite.NewStore(ctx, "events.db", nosqlite.WithoutTableMigration())
+// ...
+events, err := nosqlite.NewTable[Event](ctx, store)
+// ... later, at a convenient time:
+migrated, err := events.Migrate(ctx)
+```
+
+An unmigrated table keeps working, without the rowid guarantees above.
 
 ## License
 

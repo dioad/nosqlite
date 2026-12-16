@@ -856,3 +856,168 @@ func TestTable_UpdateWithCount(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 0, count)
 }
+
+func helperInsertFoos(ctx context.Context, t *testing.T, insert func(context.Context, Foo) error, ids ...int) {
+	t.Helper()
+
+	for _, id := range ids {
+		require.NoError(t, insert(ctx, Foo{ID: id, Name: fmt.Sprintf("foo-%d", id)}))
+	}
+}
+
+func TestTable_DeleteAllButNewest(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		keep        uint64
+		wantDeleted int64
+		wantIDs     []int
+	}{
+		{name: "keeps the newest rows by insertion order", keep: 2, wantDeleted: 3, wantIDs: []int{4, 5}},
+		{name: "keep equal to row count deletes nothing", keep: 5, wantDeleted: 0, wantIDs: []int{3, 1, 2, 4, 5}},
+		{name: "keep above row count deletes nothing", keep: 10, wantDeleted: 0, wantIDs: []int{3, 1, 2, 4, 5}},
+		{name: "keep of zero deletes every row", keep: 0, wantDeleted: 5, wantIDs: []int{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			store := helperOpenStore(t)
+			defer helperCloseStore(t, store)
+			table := helperTable[Foo](ctx, t, store)
+
+			// IDs are inserted out of numeric order so the test proves
+			// retention follows insertion order, not a JSON field.
+			helperInsertFoos(ctx, t, table.Insert, 3, 1, 2, 4, 5)
+
+			deleted, err := table.DeleteAllButNewest(ctx, tt.keep)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantDeleted, deleted)
+
+			remaining, err := table.All(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantIDs, fooIDs(remaining))
+		})
+	}
+}
+
+func TestTable_DeleteAllButNewest_EmptyTable(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+
+	deleted, err := table.DeleteAllButNewest(ctx, 3)
+	require.NoError(t, err)
+	assert.Zero(t, deleted)
+}
+
+func TestTable_QueryAfter_PagesInInsertionOrder(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+
+	helperInsertFoos(ctx, t, table.Insert, 5, 1, 4, 2, 3)
+
+	var pages [][]int
+	cursor := int64(0)
+	for {
+		rows, last, err := table.QueryAfter(ctx, All(), cursor, 2)
+		require.NoError(t, err)
+		if len(rows) == 0 {
+			assert.Equal(t, cursor, last, "an empty page must not move the cursor")
+			break
+		}
+		assert.Greater(t, last, cursor)
+		pages = append(pages, fooIDs(rows))
+		cursor = last
+	}
+
+	assert.Equal(t, [][]int{{5, 1}, {4, 2}, {3}}, pages)
+}
+
+func TestTable_QueryAfter_FiltersByClause(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+
+	helperInsertFoos(ctx, t, table.Insert, 1, 2, 3, 4, 5, 6)
+
+	rows, last, err := table.QueryAfter(ctx, GreaterThan("$.id", 2), 0, 0)
+	require.NoError(t, err)
+	assert.Equal(t, []int{3, 4, 5, 6}, fooIDs(rows))
+
+	rows, _, err = table.QueryAfter(ctx, GreaterThan("$.id", 2), last, 0)
+	require.NoError(t, err)
+	assert.Empty(t, rows)
+}
+
+// TestTable_QueryAfter_StableUnderAppendAndRetention is the case offset paging
+// gets wrong: rows deleted from the front and appended at the back between
+// pages must not cause a row to be skipped or returned twice.
+func TestTable_QueryAfter_StableUnderAppendAndRetention(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+
+	helperInsertFoos(ctx, t, table.Insert, 1, 2, 3, 4)
+
+	first, cursor, err := table.QueryAfter(ctx, All(), 0, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []int{1, 2}, fooIDs(first))
+
+	_, err = table.DeleteAllButNewest(ctx, 2)
+	require.NoError(t, err)
+	helperInsertFoos(ctx, t, table.Insert, 5)
+
+	rest, _, err := table.QueryAfter(ctx, All(), cursor, 0)
+	require.NoError(t, err)
+	assert.Equal(t, []int{3, 4, 5}, fooIDs(rest))
+}
+
+func TestTableWithTx_DeleteAllButNewestAndQueryAfter(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+
+	tx, err := store.Begin(ctx)
+	require.NoError(t, err)
+	tableTx := table.WithTransaction(tx)
+
+	helperInsertFoos(ctx, t, tableTx.Insert, 1, 2, 3, 4)
+
+	deleted, err := tableTx.DeleteAllButNewest(ctx, 3)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deleted)
+
+	rows, cursor, err := tableTx.QueryAfter(ctx, All(), 0, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []int{2, 3}, fooIDs(rows))
+
+	rows, _, err = tableTx.QueryAfter(ctx, All(), cursor, 0)
+	require.NoError(t, err)
+	assert.Equal(t, []int{4}, fooIDs(rows))
+
+	require.NoError(t, tx.Commit())
+
+	remaining, err := table.All(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []int{2, 3, 4}, fooIDs(remaining))
+}

@@ -140,7 +140,7 @@ func TestStore_Ping_DeadlineWhileConnectionBusy(t *testing.T) {
 	err = store.Ping(ctx)
 
 	require.Error(t, err)
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 2*time.Second)
 }
 
@@ -196,6 +196,6 @@ func TestNewStore_CancelledContext(t *testing.T) {
 
 	store, err := NewStore(ctx, helperTempFile(t))
 	require.Error(t, err)
-	assert.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, store)
 }
