@@ -278,3 +278,57 @@ func runMigrateExample() (err error) {
 
 	return nil
 }
+
+// exampleAccountV2 stands in for a stored type after a refactor renamed it.
+type exampleAccountV2 struct {
+	ID string `json:"id"`
+}
+
+// ExampleNewNamedTable shows a table named explicitly, so the stored data
+// stays where it is when the Go type is renamed or moved.
+func ExampleNewNamedTable() {
+	if err := runNamedTableExample(); err != nil {
+		log.Fatal(err)
+	}
+	// Output:
+	// accounts holds 1 row
+}
+
+func runNamedTableExample() (err error) {
+	dir, mkdirErr := os.MkdirTemp("", "nosqlite-named-example")
+	if mkdirErr != nil {
+		return mkdirErr
+	}
+	defer func() {
+		if rerr := os.RemoveAll(dir); rerr != nil && err == nil {
+			err = rerr
+		}
+	}()
+
+	ctx := context.Background()
+	store, err := nosqlite.NewStore(ctx, filepath.Join(dir, "accounts.db"))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+
+	accounts, err := nosqlite.NewNamedTable[exampleAccountV2](ctx, store, "accounts")
+	if err != nil {
+		return err
+	}
+	if err := accounts.Insert(ctx, exampleAccountV2{ID: "acc-1"}); err != nil {
+		return err
+	}
+
+	n, err := accounts.Count(ctx)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s holds %d row\n", accounts.Name, n)
+
+	return nil
+}

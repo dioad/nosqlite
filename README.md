@@ -93,6 +93,23 @@ func main() {
 }
 ```
 
+## Table names
+
+`NewTable[T]` names the table after `T`'s package and type: `main.User`
+becomes `main_user`. Renaming `User`, or moving it to another package, opens a
+different, empty table, and the data already stored stays behind in the old
+one.
+
+To keep the data where it is through a refactor, name the table yourself:
+
+```go
+users, err := nosqlite.NewNamedTable[User](ctx, store, "users")
+```
+
+The name must be a letter or underscore followed by letters, digits and
+underscores. Anything else returns `ErrInvalidTableName`. `ExampleNewNamedTable`
+in `example_test.go` runs this.
+
 ## Querying API
 
 `nosqlite` provides a rich set of clauses for querying your data:

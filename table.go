@@ -28,7 +28,7 @@ import (
 // preceding LIMIT ("near \"OFFSET\": syntax error").
 func paginationQuery(tableName, clauseSQL string, limit, offset uint64) string {
 	// #nosec G201 -- tableName is derived from the Go type name via
-	// tableName[T](); clauseSQL comes from clause.Clause(), which embeds no
+	// tableName[T]() or was checked against validTableName by NewNamedTable; clauseSQL comes from clause.Clause(), which embeds no
 	// caller data at all, only "?" placeholders, with every field path and
 	// value passed as a bound parameter via clause.Values()
 	query := fmt.Sprintf("SELECT data FROM `%s` WHERE %s ORDER BY rowid", tableName, clauseSQL)
@@ -339,15 +339,45 @@ func tableName[T any]() string {
 	return strings.ToLower(nameNoDots)
 }
 
+// ErrInvalidTableName is returned by NewNamedTable for a name that is not a
+// plain SQL identifier.
+var ErrInvalidTableName = errors.New("invalid table name")
+
+// validTableName matches what NewNamedTable accepts: a letter or underscore,
+// then letters, digits and underscores. A name is interpolated into SQL, so
+// nothing else is allowed.
+var validTableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
 // NewTable creates a new Table with the given type T.
 // It automatically creates the table in the database if it doesn't exist,
 // and migrates a table created by an earlier version of nosqlite to the
 // current schema unless the Store was opened with WithoutTableMigration (see
 // Table.Migrate).
+//
+// The table is named after T's package and type, so renaming T or moving it
+// to another package opens a different, empty table. Use NewNamedTable when
+// the stored data has to outlive such a refactor.
 func NewTable[T any](ctx context.Context, store *Store) (*Table[T], error) {
+	return newTable[T](ctx, store, tableName[T]())
+}
+
+// NewNamedTable creates a Table for T named name, instead of after T. Like
+// NewTable it creates the table if it doesn't exist and migrates an older one. The name decides where the
+// data lives, so T can be renamed or moved without losing it, and two types
+// can share one table's data. name must be a letter or underscore followed by
+// letters, digits and underscores; anything else returns ErrInvalidTableName.
+func NewNamedTable[T any](ctx context.Context, store *Store, name string) (*Table[T], error) {
+	if !validTableName.MatchString(name) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidTableName, name)
+	}
+
+	return newTable[T](ctx, store, name)
+}
+
+func newTable[T any](ctx context.Context, store *Store, name string) (*Table[T], error) {
 	table := &Table[T]{
 		store: store,
-		Name:  tableName[T](),
+		Name:  name,
 	}
 
 	err := table.CreateTable(ctx)
@@ -484,7 +514,7 @@ func (n *Table[T]) CreateIndex(ctx context.Context, fields ...string) (string, e
 // Delete removes items from the table that match the given clause.
 // Returns the number of rows deleted and any error.
 func (n *Table[T]) Delete(ctx context.Context, clause Clause) (int64, error) {
-	deleteStatement := fmt.Sprintf("%s `%s` WHERE %s", "DELETE FROM", n.Name, clause.Clause()) // #nosec G201 -- n.Name is derived from the Go type name via tableName[T](); clause.Clause() embeds only "?" placeholders bound via clause.Values(), except for a field path that passes validIndexField, which is interpolated as a validated literal matching CreateIndex's index expression text (see jsonField) rather than unsanitized caller data
+	deleteStatement := fmt.Sprintf("%s `%s` WHERE %s", "DELETE FROM", n.Name, clause.Clause()) // #nosec G201 -- n.Name is derived from the Go type name via tableName[T]() or was checked against validTableName by NewNamedTable; clause.Clause() embeds only "?" placeholders bound via clause.Values(), except for a field path that passes validIndexField, which is interpolated as a validated literal matching CreateIndex's index expression text (see jsonField) rather than unsanitized caller data
 	result, err := n.store.db.ExecContext(ctx, deleteStatement, clause.Values()...)
 	if err != nil {
 		return 0, fmt.Errorf("failed to delete data: %w", err)
@@ -572,7 +602,7 @@ func (n *Table[T]) Insert(ctx context.Context, data T) error {
 func (n *Table[T]) QueryOne(ctx context.Context, clause Clause) (*T, error) {
 	var data string
 
-	queryStatement := fmt.Sprintf("%s data FROM `%s` WHERE %s LIMIT 1", "SELECT", n.Name, clause.Clause()) // #nosec G201 -- n.Name is derived from the Go type name via tableName[T](); clause.Clause() embeds only "?" placeholders bound via clause.Values(), except for a field path that passes validIndexField, which is interpolated as a validated literal matching CreateIndex's index expression text (see jsonField) rather than unsanitized caller data
+	queryStatement := fmt.Sprintf("%s data FROM `%s` WHERE %s LIMIT 1", "SELECT", n.Name, clause.Clause()) // #nosec G201 -- n.Name is derived from the Go type name via tableName[T]() or was checked against validTableName by NewNamedTable; clause.Clause() embeds only "?" placeholders bound via clause.Values(), except for a field path that passes validIndexField, which is interpolated as a validated literal matching CreateIndex's index expression text (see jsonField) rather than unsanitized caller data
 	values := clause.Values()
 	row := n.store.db.QueryRowContext(ctx, queryStatement, values...)
 	err := row.Scan(&data)
@@ -666,7 +696,7 @@ func (n *Table[T]) UpdateWithCount(ctx context.Context, clause Clause, newVal T)
 		return 0, fmt.Errorf("failed to marshal data: %w", err)
 	}
 
-	updateStatement := fmt.Sprintf("%s `%s` SET data = ? WHERE %s", "UPDATE", n.Name, clause.Clause()) // #nosec G201 -- n.Name is derived from the Go type name via tableName[T](); clause.Clause() embeds only "?" placeholders bound via clause.Values(), except for a field path that passes validIndexField, which is interpolated as a validated literal matching CreateIndex's index expression text (see jsonField) rather than unsanitized caller data
+	updateStatement := fmt.Sprintf("%s `%s` SET data = ? WHERE %s", "UPDATE", n.Name, clause.Clause()) // #nosec G201 -- n.Name is derived from the Go type name via tableName[T]() or was checked against validTableName by NewNamedTable; clause.Clause() embeds only "?" placeholders bound via clause.Values(), except for a field path that passes validIndexField, which is interpolated as a validated literal matching CreateIndex's index expression text (see jsonField) rather than unsanitized caller data
 	params := append([]any{string(b)}, clause.Values()...)
 	result, err := n.store.db.ExecContext(ctx, updateStatement, params...)
 	if err != nil {
