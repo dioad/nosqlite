@@ -161,7 +161,7 @@ func (t *TableWithTx[T]) Insert(ctx context.Context, data T) error {
 	insertStatement := fmt.Sprintf("%s `%s` (data) VALUES (?)", "INSERT INTO", t.name)
 	_, err = t.tx.Exec(ctx, insertStatement, string(b))
 	if err != nil {
-		return fmt.Errorf("failed to insert data: %w", err)
+		return writeError("insert", err)
 	}
 
 	return nil
@@ -267,7 +267,7 @@ func (t *TableWithTx[T]) UpdateWithCount(ctx context.Context, clause Clause, new
 	params := append([]any{string(b)}, clause.Values()...)
 	result, err := t.tx.Exec(ctx, updateStatement, params...)
 	if err != nil {
-		return 0, fmt.Errorf("failed to update data: %w", err)
+		return 0, writeError("update", err)
 	}
 
 	rowsAffected, err := result.RowsAffected()
@@ -310,7 +310,7 @@ func (t *TableWithTx[T]) Upsert(ctx context.Context, clause Clause, newVal T) (i
 	params = append(params, values...)
 	result, err := t.tx.Exec(ctx, upsertUpdateQuery(t.name, clauseSQL), params...)
 	if err != nil {
-		return false, fmt.Errorf("failed to update data: %w", err)
+		return false, writeError("update", err)
 	}
 
 	updated, err := result.RowsAffected()
@@ -332,7 +332,7 @@ func (t *TableWithTx[T]) Upsert(ctx context.Context, clause Clause, newVal T) (i
 
 	_, err = t.tx.Exec(ctx, fmt.Sprintf("%s `%s` (data) VALUES (?)", "INSERT INTO", t.name), string(b))
 	if err != nil {
-		return false, fmt.Errorf("failed to insert data: %w", err)
+		return false, writeError("insert", err)
 	}
 
 	return true, nil
@@ -579,12 +579,7 @@ func (n *Table[T]) CreateIndex(ctx context.Context, fields ...string) (string, e
 
 	indexName := n.indexName(fields...)
 
-	indexFields := make([]string, len(fields))
-	for i, field := range fields {
-		indexFields[i] = fmt.Sprintf("data->>'%s'", field)
-	}
-
-	indexes := strings.Join(indexFields, ", ")
+	indexes := strings.Join(fieldExpressions(fields), ", ")
 
 	createIndexStatement := fmt.Sprintf("CREATE INDEX IF NOT EXISTS `%s` ON `%s` (%s)", indexName, n.Name, indexes)
 	_, err := n.store.db.ExecContext(ctx, createIndexStatement)
@@ -672,7 +667,7 @@ func (n *Table[T]) Insert(ctx context.Context, data T) error {
 	insertStatement := fmt.Sprintf("%s `%s` (data) VALUES (?)", "INSERT INTO", n.Name)
 	_, err = n.store.db.ExecContext(ctx, insertStatement, string(b))
 	if err != nil {
-		return fmt.Errorf("failed to insert data: %w", err)
+		return writeError("insert", err)
 	}
 
 	return nil
@@ -781,7 +776,7 @@ func (n *Table[T]) UpdateWithCount(ctx context.Context, clause Clause, newVal T)
 	params := append([]any{string(b)}, clause.Values()...)
 	result, err := n.store.db.ExecContext(ctx, updateStatement, params...)
 	if err != nil {
-		return 0, fmt.Errorf("failed to update data: %w", err)
+		return 0, writeError("update", err)
 	}
 
 	rowsAffected, err := result.RowsAffected()

@@ -16,6 +16,7 @@ documents while still benefiting from SQLite's performance, reliability, and ind
 - **Pagination**: Built-in support for `Limit` and `Offset`, plus stable cursor paging in insertion order.
 - **Retention**: Delete all but the newest N rows in one statement.
 - **Upsert**: Insert or replace the row a clause matches, safely under concurrency.
+- **Unique keys**: Unique indexes on JSON fields, with single-statement upserts by key.
 
 ## Installation
 
@@ -188,6 +189,45 @@ stay valid (a `Delete` followed by an `Insert` would move it to the end). If
 the clause matches more than one row, nothing changes and the error wraps
 `ErrMultipleMatches`. `TableWithTx.Upsert` does the same inside a transaction
 of your own. `ExampleTable_Upsert` is a runnable version.
+
+## Unique Keys
+
+`CreateUniqueIndex` makes one or more fields a unique key, so the database
+rejects any write that would give two rows the same key: `Insert`, `Update`
+and `Upsert` then return an error wrapping `ErrDuplicateKey`. Rows where a key
+field is missing or null are not constrained.
+
+With the index in place, `UpsertByKey` replaces the row with the value's key,
+or inserts the value, in a single statement that reads the key from the value
+itself:
+
+```go
+if _, err := floors.CreateUniqueIndex(ctx, "$.consumer"); err != nil {
+    log.Fatal(err)
+}
+err := floors.UpsertByKey(ctx, floor, "$.consumer")
+```
+
+It returns `ErrMissingKey` for a value without a key, and `ErrNoUniqueIndex`
+if the table has no unique index on exactly those fields. Unlike `Upsert` it
+does not report whether it inserted. It is also available on a `TableWithTx`.
+
+On a table that already holds duplicate keys, `CreateUniqueIndex` creates
+nothing and returns `ErrDuplicateKey`, saying how many keys are shared. Remove
+the duplicates first, for example with `DeleteAllButNewestPerKey`, which keeps
+the newest row for each key:
+
+```go
+if _, err := floors.DeleteAllButNewestPerKey(ctx, "$.consumer"); err != nil {
+    log.Fatal(err)
+}
+if _, err := floors.CreateUniqueIndex(ctx, "$.consumer"); err != nil {
+    log.Fatal(err) // a writer added a duplicate in between: safe to retry
+}
+```
+
+`Migrate` keeps unique indexes. `ExampleTable_UpsertByKey` is a runnable
+version.
 
 ## Schema Migration
 

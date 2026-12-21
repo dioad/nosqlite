@@ -2,6 +2,7 @@ package nosqlite_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -399,6 +400,71 @@ func runUpsertExample() (err error) {
 		return err
 	}
 	fmt.Printf("rows: %d, position: %d\n", n, floor.Position)
+
+	return nil
+}
+
+// ExampleTable_UpsertByKey makes a field a unique key, then saves values by
+// that key in a single statement each.
+func ExampleTable_UpsertByKey() {
+	if err := runUpsertByKeyExample(); err != nil {
+		log.Fatal(err)
+	}
+	// Output:
+	// rows: 1, position: 42
+	// duplicate insert rejected: true
+}
+
+// runUpsertByKeyExample holds ExampleTable_UpsertByKey's logic so its defers
+// run on every path; see runExample.
+func runUpsertByKeyExample() (err error) {
+	dir, mkdirErr := os.MkdirTemp("", "nosqlite-upsert-by-key-example")
+	if mkdirErr != nil {
+		return mkdirErr
+	}
+	defer func() {
+		if rerr := os.RemoveAll(dir); rerr != nil && err == nil {
+			err = rerr
+		}
+	}()
+
+	ctx := context.Background()
+	store, err := nosqlite.NewStore(ctx, filepath.Join(dir, "floors.db"))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+
+	floors, err := nosqlite.NewTable[exampleFloor](ctx, store)
+	if err != nil {
+		return err
+	}
+	if _, err := floors.CreateUniqueIndex(ctx, "$.consumer"); err != nil {
+		return err
+	}
+
+	for _, position := range []int{7, 42} {
+		if err := floors.UpsertByKey(ctx, exampleFloor{Consumer: "billing", Position: position}, "$.consumer"); err != nil {
+			return err
+		}
+	}
+
+	n, err := floors.Count(ctx)
+	if err != nil {
+		return err
+	}
+	floor, err := floors.QueryOne(ctx, nosqlite.Equal("$.consumer", "billing"))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("rows: %d, position: %d\n", n, floor.Position)
+
+	err = floors.Insert(ctx, exampleFloor{Consumer: "billing"})
+	fmt.Println("duplicate insert rejected:", errors.Is(err, nosqlite.ErrDuplicateKey))
 
 	return nil
 }
