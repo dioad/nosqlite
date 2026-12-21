@@ -152,12 +152,12 @@ func (n *Table[T]) CreateUniqueIndex(ctx context.Context, fields ...string) (str
 		return created, nil
 	}
 	if !isUniqueViolation(err) {
-		return "", fmt.Errorf("failed to create unique index %s: %w", indexName, err)
+		return "", err
 	}
 
 	var shared int64
 	if countErr := n.store.db.QueryRowContext(ctx, duplicateKeyCountQuery(n.name, expressions)).Scan(&shared); countErr != nil {
-		return "", fmt.Errorf("failed to create unique index %s: %w: %w", indexName, ErrDuplicateKey, err)
+		return "", fmt.Errorf("%w: %w", ErrDuplicateKey, err)
 	}
 
 	return "", fmt.Errorf("failed to create unique index %s: %d keys are shared by more than one row: %w", indexName, shared, ErrDuplicateKey)

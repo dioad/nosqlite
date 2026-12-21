@@ -482,9 +482,11 @@ func (n *Table[T]) TableName() string {
 
 // CreateTable creates the table in the database if it does not already exist.
 func (n *Table[T]) CreateTable(ctx context.Context) error {
-	_, err := n.store.db.ExecContext(ctx, fmt.Sprintf(createTableSQL, quoteIdent(n.name)))
+	if _, err := n.store.db.ExecContext(ctx, fmt.Sprintf(createTableSQL, quoteIdent(n.name))); err != nil {
+		return fmt.Errorf("failed to create table %q: %w", n.name, err)
+	}
 
-	return err
+	return nil
 }
 
 // ops returns the table operations, run on the store's connection pool.

@@ -1492,3 +1492,36 @@ func TestTable_QueryOne_ReturnsOldestMatch(t *testing.T) {
 	require.NotNil(t, got)
 	assert.Equal(t, 3, got.ID, "the first row inserted, within a transaction")
 }
+
+// TestTable_SchemaErrorsNameTheirObject is a regression test: CreateTable
+// (and through it NewTable) and CreateIndex returned the driver's error
+// unwrapped, saying nothing of which table or index failed.
+func TestTable_SchemaErrorsNameTheirObject(t *testing.T) {
+	t.Parallel()
+
+	t.Run("CreateTable", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		store := helperOpenStore(t)
+		helperCloseStore(t, store)
+
+		_, err := NewNamedTable[Foo](ctx, store, "closed")
+		require.ErrorContains(t, err, `failed to create table "closed"`)
+	})
+
+	t.Run("CreateIndex", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		store := helperOpenStore(t)
+		defer helperCloseStore(t, store)
+		table, err := NewNamedTable[Foo](ctx, store, "dropped")
+		require.NoError(t, err)
+		_, err = store.db.ExecContext(ctx, "DROP TABLE dropped")
+		require.NoError(t, err)
+
+		_, err = table.CreateIndex(ctx, "$.id")
+		require.ErrorContains(t, err, "failed to create index idx_dropped_id")
+	})
+}

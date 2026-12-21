@@ -83,8 +83,8 @@ func schemaObjectSQL(ctx context.Context, q dbtx, name string) (string, bool, er
 // same name. CREATE INDEX IF NOT EXISTS would then silently do nothing for
 // the second; ensureIndex instead checks what holds the name, both before
 // creating and after, and never reports success for an index that does not
-// exist. An error from the CREATE statement itself is returned unwrapped, so
-// the caller can inspect it.
+// exist. An error from the CREATE statement itself is wrapped with %w, so
+// the caller can still inspect it, for example with isUniqueViolation.
 func ensureIndex(ctx context.Context, db *sql.DB, name string, s indexSpec) (string, error) {
 	existing, found, err := schemaObjectSQL(ctx, db, name)
 	if err != nil {
@@ -95,7 +95,7 @@ func ensureIndex(ctx context.Context, db *sql.DB, name string, s indexSpec) (str
 	}
 
 	if _, err := db.ExecContext(ctx, s.statement(name)); err != nil {
-		return "", err
+		return "", fmt.Errorf("failed to create index %s: %w", name, err)
 	}
 
 	existing, found, err = schemaObjectSQL(ctx, db, name)
