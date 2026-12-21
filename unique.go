@@ -88,9 +88,7 @@ func keyNotNull(expressions []string) string {
 
 // duplicateKeyCountQuery counts the keys that more than one row shares.
 func duplicateKeyCountQuery(tableName string, expressions []string) string {
-	// #nosec G201 -- tableName is derived from the Go type name via
-	// tableName[T]() or was checked against validTableName by NewNamedTable;
-	// expressions are built from fields checked by validateIndexFields
+	// #nosec G201 -- see quoteIdent
 	return fmt.Sprintf(
 		"SELECT COUNT(*) FROM (SELECT 1 FROM %s WHERE %s GROUP BY %s HAVING COUNT(*) > 1)",
 		quoteIdent(tableName), keyNotNull(expressions), strings.Join(expressions, ", "),
@@ -107,7 +105,7 @@ func upsertByKeyQuery(tableName string, expressions []string) string {
 		keyOfValue[i] = strings.Replace(expression, "data->>", "v->>", 1)
 	}
 
-	// #nosec G201 -- see duplicateKeyCountQuery
+	// #nosec G201 -- see quoteIdent
 	return fmt.Sprintf(
 		"INSERT INTO %s (data) SELECT v FROM (SELECT ? AS v) WHERE %s ON CONFLICT (%s) DO UPDATE SET data = excluded.data",
 		quoteIdent(tableName), keyNotNull(keyOfValue), strings.Join(expressions, ", "),
@@ -180,7 +178,7 @@ func (n *Table[T]) DeleteAllButNewestPerKey(ctx context.Context, fields ...strin
 	}
 
 	expressions := fieldExpressions(fields)
-	// #nosec G201 -- see duplicateKeyCountQuery
+	// #nosec G201 -- see quoteIdent
 	statement := fmt.Sprintf(
 		"DELETE FROM %[1]s WHERE %[2]s AND rowid NOT IN (SELECT MAX(rowid) FROM %[1]s WHERE %[2]s GROUP BY %[3]s)",
 		quoteIdent(n.name), keyNotNull(expressions), strings.Join(expressions, ", "),

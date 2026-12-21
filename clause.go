@@ -32,6 +32,13 @@ type number interface {
 
 // Clause represents a query condition that can be converted to SQL.
 // It provides a fluent interface for combining multiple conditions using AND and OR operators.
+//
+// Clauses built by this package's constructors (Equal, In, And and so on)
+// never put a caller's value into the SQL text. Clause can also be
+// implemented outside this package, but the SQL such an implementation
+// returns from Clause() is inserted into every statement as is: it must
+// refer only to the data column, and must not contain caller data, which
+// belongs in Values().
 type Clause interface {
 	// Clause returns the SQL representation of the condition, using '?' as
 	// placeholders for comparison values, and for the JSON field path too

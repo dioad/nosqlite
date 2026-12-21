@@ -29,7 +29,7 @@ func (o tableOps[T]) insert(ctx context.Context, data T) error {
 		return fmt.Errorf("failed to marshal data: %w", err)
 	}
 
-	insertStatement := fmt.Sprintf("%s %s (data) VALUES (?)", "INSERT INTO", quoteIdent(o.name))
+	insertStatement := "INSERT INTO " + quoteIdent(o.name) + " (data) VALUES (?)"
 	_, err = o.db.ExecContext(ctx, insertStatement, string(b))
 	if err != nil {
 		return writeError("insert", err)
@@ -41,7 +41,7 @@ func (o tableOps[T]) insert(ctx context.Context, data T) error {
 func (o tableOps[T]) queryOne(ctx context.Context, clause Clause) (*T, error) {
 	var data string
 
-	queryStatement := fmt.Sprintf("%s data FROM %s WHERE %s LIMIT 1", "SELECT", quoteIdent(o.name), clause.Clause()) // #nosec G201 -- o.name is derived from the Go type name via tableName[T]() or was checked against validTableName by NewNamedTable; clause.Clause() embeds only "?" placeholders bound via clause.Values(), except for a field path that passes validIndexField, which is interpolated as a validated literal matching CreateIndex's index expression text (see jsonField) rather than unsanitized caller data
+	queryStatement := fmt.Sprintf("SELECT data FROM %s WHERE %s LIMIT 1", quoteIdent(o.name), clause.Clause()) // #nosec G201 -- see quoteIdent
 	err := o.db.QueryRowContext(ctx, queryStatement, clause.Values()...).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		//nolint:nilnil // (nil, nil) is the documented "no match" contract for QueryOne; a sentinel error would be a breaking API change.
@@ -106,7 +106,7 @@ func (o tableOps[T]) updateWithCount(ctx context.Context, clause Clause, newVal 
 		return 0, fmt.Errorf("failed to marshal data: %w", err)
 	}
 
-	updateStatement := fmt.Sprintf("%s %s SET data = ? WHERE %s", "UPDATE", quoteIdent(o.name), clause.Clause()) // #nosec G201 -- see queryOne
+	updateStatement := fmt.Sprintf("UPDATE %s SET data = ? WHERE %s", quoteIdent(o.name), clause.Clause()) // #nosec G201 -- see quoteIdent
 	params := append([]any{string(b)}, clause.Values()...)
 	result, err := o.db.ExecContext(ctx, updateStatement, params...)
 	if err != nil {
@@ -137,7 +137,7 @@ func (o tableOps[T]) execDelete(ctx context.Context, statement string, args ...a
 }
 
 func (o tableOps[T]) delete(ctx context.Context, clause Clause) (int64, error) {
-	deleteStatement := fmt.Sprintf("%s %s WHERE %s", "DELETE FROM", quoteIdent(o.name), clause.Clause()) // #nosec G201 -- see queryOne
+	deleteStatement := fmt.Sprintf("DELETE FROM %s WHERE %s", quoteIdent(o.name), clause.Clause()) // #nosec G201 -- see quoteIdent
 
 	return o.execDelete(ctx, deleteStatement, clause.Values()...)
 }
@@ -164,7 +164,7 @@ func (o tableOps[T]) queryAfter(ctx context.Context, clause Clause, afterRowID i
 
 func (o tableOps[T]) count(ctx context.Context) (uint64, error) {
 	var c uint64
-	err := o.db.QueryRowContext(ctx, fmt.Sprintf("%s COUNT(*) AS count FROM %s", "SELECT", quoteIdent(o.name))).Scan(&c)
+	err := o.db.QueryRowContext(ctx, "SELECT COUNT(*) AS count FROM "+quoteIdent(o.name)).Scan(&c)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count rows: %w", err)
 	}

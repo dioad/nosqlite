@@ -154,7 +154,7 @@ func migrateTable(ctx context.Context, tx *sql.Tx, name string) (bool, error) {
 	}
 
 	scratch := name + migrationTableSuffix
-	// #nosec G201 -- name is derived from the Go type name via tableName[T]()
+	// #nosec G201 -- see quoteIdent
 	rebuild := []string{
 		"DROP TABLE IF EXISTS " + quoteIdent(scratch),
 		fmt.Sprintf(createTableSQL, quoteIdent(scratch)),

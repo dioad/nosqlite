@@ -26,10 +26,7 @@ import (
 // caller didn't request one, because SQLite rejects a bare OFFSET with no
 // preceding LIMIT ("near \"OFFSET\": syntax error").
 func paginationQuery(tableName, clauseSQL string, limit, offset uint64) string {
-	// #nosec G201 -- tableName is derived from the Go type name via
-	// tableName[T]() or was checked against validTableName by NewNamedTable; clauseSQL comes from clause.Clause(), which embeds no
-	// caller data at all, only "?" placeholders, with every field path and
-	// value passed as a bound parameter via clause.Values()
+	// #nosec G201 -- see quoteIdent
 	query := fmt.Sprintf("SELECT data FROM %s WHERE %s ORDER BY rowid", quoteIdent(tableName), clauseSQL)
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
@@ -54,7 +51,7 @@ func paginationQuery(tableName, clauseSQL string, limit, offset uint64) string {
 // parameter regardless of table size, unlike deleting by an In clause, which
 // fails past SQLite's bound-variable limit.
 func deleteAllButNewestQuery(tableName string) string {
-	// #nosec G201 -- tableName is derived from the Go type name via tableName[T]()
+	// #nosec G201 -- see quoteIdent
 	return fmt.Sprintf(
 		"DELETE FROM %[1]s WHERE rowid <= (SELECT rowid FROM %[1]s ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
 		quoteIdent(tableName),
@@ -65,9 +62,7 @@ func deleteAllButNewestQuery(tableName string) string {
 // TableWithTx's QueryAfter. Its first parameter is the rowid cursor, followed
 // by clauseSQL's own values.
 func queryAfterQuery(tableName, clauseSQL string, limit uint64) string {
-	// #nosec G201 -- tableName is derived from the Go type name via
-	// tableName[T](); clauseSQL comes from clause.Clause(), which embeds only
-	// "?" placeholders and validated field-path literals
+	// #nosec G201 -- see quoteIdent
 	query := fmt.Sprintf("SELECT rowid, data FROM %s WHERE rowid > ? AND %s ORDER BY rowid", quoteIdent(tableName), clauseSQL)
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
@@ -121,7 +116,7 @@ var ErrValueDoesNotMatchClause = errors.New("value does not match the upsert cla
 // a one-row subquery with the value as data stands in for the table. Its
 // parameters are the value's JSON, then clause.Values().
 func valueMatchesQuery(clauseSQL string) string {
-	// #nosec G201 -- see upsertUpdateQuery
+	// #nosec G201 -- see quoteIdent
 	return "SELECT COUNT(*) FROM (SELECT ? AS data) WHERE " + clauseSQL
 }
 
@@ -154,10 +149,7 @@ func (o tableOps[T]) upsertValue(ctx context.Context, clause Clause, newVal T) (
 // SQLite's write lock before Upsert decides whether to insert, even if it was
 // begun as a deferred transaction.
 func upsertUpdateQuery(tableName, clauseSQL string) string {
-	// #nosec G201 -- tableName is derived from the Go type name via
-	// tableName[T]() or was checked against validTableName by NewNamedTable;
-	// clauseSQL comes from clause.Clause(), whose caller values are all bound
-	// "?" parameters
+	// #nosec G201 -- see quoteIdent
 	return fmt.Sprintf(
 		"UPDATE %[1]s SET data = ? WHERE %[2]s AND (SELECT COUNT(*) FROM (SELECT 1 FROM %[1]s WHERE %[2]s LIMIT 2)) = 1",
 		quoteIdent(tableName), clauseSQL,
@@ -167,7 +159,7 @@ func upsertUpdateQuery(tableName, clauseSQL string) string {
 // upsertCountQuery builds the statement that counts the rows clauseSQL
 // matches, stopping at two, which is all Upsert needs to tell none from many.
 func upsertCountQuery(tableName, clauseSQL string) string {
-	// #nosec G201 -- see upsertUpdateQuery
+	// #nosec G201 -- see quoteIdent
 	return fmt.Sprintf("SELECT COUNT(*) FROM (SELECT 1 FROM %s WHERE %s LIMIT 2)", quoteIdent(tableName), clauseSQL)
 }
 
@@ -288,7 +280,7 @@ func (t *TableWithTx[T]) Upsert(ctx context.Context, clause Clause, newVal T) (i
 		t.beforeUpsertInsert()
 	}
 
-	_, err = db.ExecContext(ctx, fmt.Sprintf("%s %s (data) VALUES (?)", "INSERT INTO", quoteIdent(t.name)), data)
+	_, err = db.ExecContext(ctx, "INSERT INTO "+quoteIdent(t.name)+" (data) VALUES (?)", data)
 	if err != nil {
 		return false, writeError("insert", err)
 	}
@@ -360,6 +352,20 @@ func tableName[T any]() string {
 // interpolated into SQL through quoteIdent, so safety does not depend on how
 // the name was obtained: NewNamedTable validates its name, but a name NewTable
 // derives from a type may contain any character a Go type's string form can.
+//
+// This is also the single justification for the package's "#nosec G201 --
+// see quoteIdent" comments. SQL text is built with fmt.Sprintf from:
+//
+//   - table and index names, always through quoteIdent;
+//   - clause SQL from Clause.Clause(). Clauses built by this package bind
+//     every comparison value as a "?" parameter. A JSON field path is
+//     interpolated as a '...' literal only when it matches validIndexField,
+//     whose characters cannot end the literal, so expression indexes match
+//     (see jsonField); any other path is bound too. A Clause implemented
+//     outside this package is trusted: its SQL is used as is (see Clause);
+//   - index expressions from fieldExpressions, whose fields have passed
+//     validateIndexFields;
+//   - integers formatted with %d.
 func quoteIdent(name string) string {
 	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
 }
