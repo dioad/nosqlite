@@ -140,14 +140,19 @@ func (o tableOps[T]) upsertValue(ctx context.Context, clause Clause, newVal T) (
 	return string(b), nil
 }
 
-// upsertUpdateQuery builds the UPDATE statement Upsert runs first. It
-// replaces the data of the row clauseSQL matches, but only when exactly one
-// row matches: the subquery counts matches, stopping at two. Its parameters
-// are the new data, then clause.Values() twice.
+// upsertUpdateQuery builds the UPDATE statement Upsert runs as its first
+// write, after checking that the value satisfies the clause. It replaces the
+// data of the row clauseSQL matches, but only when exactly one row matches:
+// the subquery counts matches, stopping at two. Its parameters are the new
+// data, then clause.Values() twice.
 //
-// Running the UPDATE first, rather than a SELECT, means the transaction holds
-// SQLite's write lock before Upsert decides whether to insert, even if it was
-// begun as a deferred transaction.
+// Running the UPDATE before reading the table, rather than a SELECT, means
+// the transaction holds SQLite's write lock before Upsert decides whether to
+// insert. Under NewStore's _txlock=immediate the lock is held from BEGIN
+// anyway. In a deferred transaction the value check, which reads no table,
+// may still start a read snapshot; if another writer commits in between, the
+// UPDATE then fails with SQLITE_BUSY rather than deciding on a stale view, so
+// a duplicate is never inserted either way.
 func upsertUpdateQuery(tableName, clauseSQL string) string {
 	// #nosec G201 -- see quoteIdent
 	return fmt.Sprintf(

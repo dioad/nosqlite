@@ -141,8 +141,8 @@ no effect.
 - `Like(field, pattern)`
 - `True(field)`, `False(field)`
 - `Contains(field, value)`
-- `ContainsAll(field, values...)`
-- `ContainsAny(field, values...)`
+- `ContainsAll(field, values...)`: with no values, matches every document
+- `ContainsAny(field, values...)`: with no values, matches no document
 - `IsNull(field)`: the field is absent or JSON `null`
 - `IsNotNull(field)`: the field is present and not `null`
 
@@ -157,6 +157,21 @@ clause := nosqlite.Or(
     ),
 )
 ```
+
+`QueryOne` returns the oldest matching document (by insertion order) when
+several match, or `nil` when none does.
+
+## Indexes
+
+`CreateIndex(ctx, fields...)` and `CreateUniqueIndex(ctx, fields...)` index
+JSON fields and return the index's name, normally `idx_<table>_<fields>` (or
+`uidx_...` for a unique index). Distinct field lists can map to the same
+readable name, for example `("a", "b_c")` and `("a_b", "c")`, or names that
+differ only in case, so when the name is already held by a different index
+the new one gets a short hash suffix instead. Calling either again finds the
+existing index. If no name can be used, the error wraps `ErrIndexConflict`.
+Query clauses use an index when they name a field exactly as it was indexed,
+for example `$.name` for an index created on `$.name`.
 
 ## Cursor Paging and Retention
 
