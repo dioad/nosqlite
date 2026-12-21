@@ -17,22 +17,16 @@ import (
 // never handed out twice, even after the row holding the highest one is
 // deleted, and VACUUM never renumbers rows. QueryAfter's cursor and
 // DeleteAllButNewest's notion of "newest" rely on both.
-const createTableSQL = "CREATE TABLE IF NOT EXISTS `%s` (rowid INTEGER PRIMARY KEY AUTOINCREMENT, data jsonb)"
+const createTableSQL = "CREATE TABLE IF NOT EXISTS %s (rowid INTEGER PRIMARY KEY AUTOINCREMENT, data jsonb)"
 
 // migrationTableSuffix names the scratch table a migration copies rows into
 // before swapping it in under the original name.
 const migrationTableSuffix = "__nosqlite_migrate"
 
-// queryer is the subset of *sql.DB and *sql.Tx that tableNeedsMigration uses,
-// so it can run both before and inside the migration transaction.
-type queryer interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
 // tableNeedsMigration reports whether the named table exists with the legacy
 // schema, (data jsonb) with no AUTOINCREMENT rowid. A table that does not
 // exist yet does not need migrating.
-func tableNeedsMigration(ctx context.Context, q queryer, name string) (bool, error) {
+func tableNeedsMigration(ctx context.Context, q dbtx, name string) (bool, error) {
 	var schema string
 	err := q.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", name).Scan(&schema)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -88,7 +82,7 @@ func isReadOnly(err error) bool {
 // NewStore configures. With a *sql.DB passed to NewStoreWithDB without
 // _txlock=immediate, the loser may instead fail with SQLITE_BUSY.
 func (n *Table[T]) Migrate(ctx context.Context) (bool, error) {
-	needed, err := tableNeedsMigration(ctx, n.store.db, n.Name)
+	needed, err := tableNeedsMigration(ctx, n.store.db, n.name)
 	if err != nil || !needed {
 		return false, err
 	}
@@ -97,7 +91,7 @@ func (n *Table[T]) Migrate(ctx context.Context) (bool, error) {
 	// it runs on one pinned connection rather than whichever the pool picks.
 	conn, err := n.store.db.Conn(ctx)
 	if err != nil {
-		return false, fmt.Errorf("failed to get connection to migrate table %q: %w", n.Name, err)
+		return false, fmt.Errorf("failed to get connection to migrate table %q: %w", n.name, err)
 	}
 	defer func() { _ = conn.Close() }()
 
@@ -108,16 +102,16 @@ func (n *Table[T]) Migrate(ctx context.Context) (bool, error) {
 	// renamed into its place. With it, the view resolves the name again once
 	// the rename completes.
 	if _, err := conn.ExecContext(ctx, "PRAGMA legacy_alter_table = ON"); err != nil {
-		return false, fmt.Errorf("failed to prepare migration of table %q: %w", n.Name, err)
+		return false, fmt.Errorf("failed to prepare migration of table %q: %w", n.name, err)
 	}
 	defer resetLegacyAlterTable(ctx, conn)
 
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
-		return false, fmt.Errorf("failed to begin migration of table %q: %w", n.Name, err)
+		return false, fmt.Errorf("failed to begin migration of table %q: %w", n.name, err)
 	}
 
-	migrated, err := migrateTable(ctx, tx, n.Name)
+	migrated, err := migrateTable(ctx, tx, n.name)
 	if err != nil {
 		_ = tx.Rollback()
 
@@ -128,7 +122,7 @@ func (n *Table[T]) Migrate(ctx context.Context) (bool, error) {
 	}
 
 	if err := tx.Commit(); err != nil {
-		return false, fmt.Errorf("failed to commit migration of table %q: %w", n.Name, err)
+		return false, fmt.Errorf("failed to commit migration of table %q: %w", n.name, err)
 	}
 
 	return true, nil
@@ -160,13 +154,13 @@ func migrateTable(ctx context.Context, tx *sql.Tx, name string) (bool, error) {
 	}
 
 	scratch := name + migrationTableSuffix
-	// #nosec G201 -- name is derived from the Go type name via tableName[T]()
+	// #nosec G201 -- see quoteIdent
 	rebuild := []string{
-		fmt.Sprintf("DROP TABLE IF EXISTS `%s`", scratch),
-		fmt.Sprintf(createTableSQL, scratch),
-		fmt.Sprintf("INSERT INTO `%s` (rowid, data) SELECT rowid, data FROM `%s` ORDER BY rowid", scratch, name),
-		fmt.Sprintf("DROP TABLE `%s`", name),
-		fmt.Sprintf("ALTER TABLE `%s` RENAME TO `%s`", scratch, name),
+		"DROP TABLE IF EXISTS " + quoteIdent(scratch),
+		fmt.Sprintf(createTableSQL, quoteIdent(scratch)),
+		fmt.Sprintf("INSERT INTO %s (rowid, data) SELECT rowid, data FROM %s ORDER BY rowid", quoteIdent(scratch), quoteIdent(name)),
+		"DROP TABLE " + quoteIdent(name),
+		fmt.Sprintf("ALTER TABLE %s RENAME TO %s", quoteIdent(scratch), quoteIdent(name)),
 	}
 	statements := make([]string, 0, len(rebuild)+len(dependents))
 	statements = append(statements, rebuild...)

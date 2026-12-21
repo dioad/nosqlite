@@ -1216,11 +1216,13 @@ func TestTableWithTx_Upsert(t *testing.T) {
 }
 
 // TestTable_Upsert_HoldsWriteLockUntilInsert pins the guarantee the
-// concurrent test above can only sample: a second Upsert of the same key
-// cannot run between the first one deciding to insert and inserting. It
-// holds the first Upsert in that window and starts a second. If Upsert did
-// not hold the write lock across the window, the second would also find no
-// row and insert, leaving two.
+// concurrent test above can only sample: an Upsert cannot decide to insert
+// on a view of the table that another writer is about to change. The first
+// Upsert runs in an open transaction, which holds the write lock, and has
+// inserted the key but not committed. A concurrent Table.Upsert of the same
+// key must wait for that commit and then replace the row. If it checked for
+// the row outside its write transaction, WAL would let it read past the
+// uncommitted insert, find nothing, and insert a duplicate.
 func TestTable_Upsert_HoldsWriteLockUntilInsert(t *testing.T) {
 	t.Parallel()
 
@@ -1229,46 +1231,28 @@ func TestTable_Upsert_HoldsWriteLockUntilInsert(t *testing.T) {
 	defer helperCloseStore(t, store)
 	table := helperTable[Foo](ctx, t, store)
 
-	inWindow := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	table.beforeUpsertInsert = func() {
-		// Only the first Upsert to reach the window is held.
-		once.Do(func() {
-			close(inWindow)
-			<-release
-		})
-	}
+	tx, err := store.Begin(ctx)
+	require.NoError(t, err)
+	inserted, err := table.WithTransaction(tx).Upsert(ctx, Equal("$.id", 1), Foo{ID: 1, Name: "first"})
+	require.NoError(t, err)
+	require.True(t, inserted)
 
 	type outcome struct {
 		inserted bool
 		err      error
 	}
-	first := make(chan outcome, 1)
-	go func() {
-		inserted, err := table.Upsert(ctx, Equal("$.id", 1), Foo{ID: 1, Name: "first"})
-		first <- outcome{inserted, err}
-	}()
-	<-inWindow
-
 	second := make(chan outcome, 1)
 	go func() {
 		inserted, err := table.Upsert(ctx, Equal("$.id", 1), Foo{ID: 1, Name: "second"})
 		second <- outcome{inserted, err}
 	}()
 
-	// The second Upsert should wait on the write lock. Give it time to finish
-	// if it wrongly does not, so that the failure shows as two rows below.
 	select {
 	case got := <-second:
-		second <- got
+		t.Fatalf("the second Upsert finished while the first held the write lock: %+v", got)
 	case <-time.After(200 * time.Millisecond):
 	}
-	close(release)
-
-	firstGot := <-first
-	require.NoError(t, firstGot.err)
-	assert.True(t, firstGot.inserted, "the first Upsert should insert")
+	require.NoError(t, tx.Commit())
 
 	secondGot := <-second
 	require.NoError(t, secondGot.err)
@@ -1277,4 +1261,282 @@ func TestTable_Upsert_HoldsWriteLockUntilInsert(t *testing.T) {
 	all, err := table.All(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, []Foo{{ID: 1, Name: "second"}}, all)
+}
+
+func TestQuoteIdent(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "`plain`", quoteIdent("plain"))
+	assert.Equal(t, "`a``b`", quoteIdent("a`b"))
+}
+
+// TestNewTable_NameFromTypeWithBacktick is a regression test: table names
+// were interpolated between backticks without escaping, so a type whose
+// string form contains a backtick (here via an interpreted-string struct
+// tag) broke out of the quoting and NewTable failed with a syntax error.
+func TestNewTable_NameFromTypeWithBacktick(t *testing.T) {
+	t.Parallel()
+
+	type tagged = struct {
+		A string "json:\"a\" x:\"`\"" //nolint:tagalign // an interpreted string, so the tag can hold a backtick
+	}
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+
+	table, err := NewTable[tagged](ctx, store)
+	require.NoError(t, err)
+	assert.Contains(t, table.TableName(), "`")
+
+	require.NoError(t, table.Insert(ctx, tagged{A: "x"}))
+	all, err := table.All(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []tagged{{A: "x"}}, all)
+}
+
+// TestNewTable_InterfaceType is a regression test: NewTable[any] used to
+// panic on a nil reflect.Type.
+func TestNewTable_InterfaceType(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+
+	_, err := NewTable[any](ctx, store)
+	require.ErrorIs(t, err, ErrInvalidTableName)
+}
+
+// TestTable_ChangingNameHasNoEffect is a regression test: Name is exported,
+// and every operation used to interpolate it, so changing it after
+// NewNamedTable validated the original bypassed that validation.
+func TestTable_ChangingNameHasNoEffect(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+
+	table, err := NewNamedTable[Foo](ctx, store, "foos")
+	require.NoError(t, err)
+
+	table.Name = "foos` WHERE 1=1; --"
+	require.NoError(t, table.Insert(ctx, Foo{ID: 1}))
+
+	count, err := table.Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), count)
+	assert.Equal(t, "foos", table.TableName())
+}
+
+// TestTable_Upsert_ValueMustMatchClause is a regression test: Upsert used to
+// store a value its own clause did not match, so the next Upsert with that
+// clause found nothing and inserted again, adding a row on every call.
+func TestTable_Upsert_ValueMustMatchClause(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		existing []Foo
+		clause   Clause
+		newVal   Foo
+	}{
+		{
+			name:   "insert of a value with a different key",
+			clause: Equal("$.id", 7),
+			newVal: Foo{ID: 8},
+		},
+		{
+			name:   "insert where the clause compares a number as a string",
+			clause: Equal("$.id", "7"),
+			newVal: Foo{ID: 7},
+		},
+		{
+			name:     "update that would move the row away from the clause",
+			existing: []Foo{{ID: 7, Name: "seven"}},
+			clause:   Equal("$.id", 7),
+			newVal:   Foo{ID: 8, Name: "eight"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			store := helperOpenStore(t)
+			defer helperCloseStore(t, store)
+			table := helperTable[Foo](ctx, t, store)
+			for _, foo := range test.existing {
+				require.NoError(t, table.Insert(ctx, foo))
+			}
+
+			for range 2 {
+				_, err := table.Upsert(ctx, test.clause, test.newVal)
+				require.ErrorIs(t, err, ErrValueDoesNotMatchClause)
+			}
+
+			all, err := table.All(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, append([]Foo{}, test.existing...), all, "nothing may change")
+		})
+	}
+}
+
+func TestTableWithTx_Upsert_ValueMustMatchClauseLeavesTxUsable(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+
+	tx, err := store.Begin(ctx)
+	require.NoError(t, err)
+	withTx := table.WithTransaction(tx)
+
+	_, err = withTx.Upsert(ctx, Equal("$.id", 1), Foo{ID: 2})
+	require.ErrorIs(t, err, ErrValueDoesNotMatchClause)
+
+	inserted, err := withTx.Upsert(ctx, Equal("$.id", 1), Foo{ID: 1})
+	require.NoError(t, err)
+	assert.True(t, inserted)
+	require.NoError(t, tx.Commit())
+
+	all, err := table.All(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []Foo{{ID: 1}}, all)
+}
+
+// TestTable_QueryManyContainsWithNoValues is a regression test: ContainsAll
+// and ContainsAny with no values rendered "()", a SQL syntax error.
+func TestTable_QueryManyContainsWithNoValues(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+	require.NoError(t, table.Insert(ctx, Foo{ID: 1, List: []string{"a"}}))
+	require.NoError(t, table.Insert(ctx, Foo{ID: 2}))
+
+	all, err := table.QueryMany(ctx, ContainsAll[string]("$.list"))
+	require.NoError(t, err)
+	assert.Len(t, all, 2, "an array contains every one of no values")
+
+	none, err := table.QueryMany(ctx, ContainsAny[string]("$.list"))
+	require.NoError(t, err)
+	assert.Empty(t, none, "an array contains none of no values")
+
+	either, err := table.QueryMany(ctx, Or(ContainsAny[string]("$.list"), Equal("$.id", 2)))
+	require.NoError(t, err)
+	assert.Equal(t, []Foo{{ID: 2}}, either)
+}
+
+func TestTable_CreateIndex_RequiresAField(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+
+	name, err := table.CreateIndex(ctx)
+	require.ErrorContains(t, err, "at least one field is required")
+	assert.Empty(t, name)
+}
+
+// TestTable_QueryOne_ReturnsOldestMatch is a regression test: QueryOne had
+// no ORDER BY, so with several matches the row returned depended on the
+// query plan. Here an index on $.id orders the matches differently from
+// insertion order.
+func TestTable_QueryOne_ReturnsOldestMatch(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+
+	_, err := table.CreateIndex(ctx, "$.id")
+	require.NoError(t, err)
+	helperInsertFoos(ctx, t, table.Insert, 3, 1, 2)
+
+	got, err := table.QueryOne(ctx, GreaterThan("$.id", 0))
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, 3, got.ID, "the first row inserted")
+
+	tx, err := store.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	got, err = table.WithTransaction(tx).QueryOne(ctx, GreaterThan("$.id", 0))
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, 3, got.ID, "the first row inserted, within a transaction")
+}
+
+// TestTable_SchemaErrorsNameTheirObject is a regression test: CreateTable
+// (and through it NewTable) and CreateIndex returned the driver's error
+// unwrapped, saying nothing of which table or index failed.
+func TestTable_SchemaErrorsNameTheirObject(t *testing.T) {
+	t.Parallel()
+
+	t.Run("CreateTable", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		store := helperOpenStore(t)
+		helperCloseStore(t, store)
+
+		_, err := NewNamedTable[Foo](ctx, store, "closed")
+		require.ErrorContains(t, err, `failed to create table "closed"`)
+	})
+
+	t.Run("CreateIndex", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		store := helperOpenStore(t)
+		defer helperCloseStore(t, store)
+		table, err := NewNamedTable[Foo](ctx, store, "dropped")
+		require.NoError(t, err)
+		_, err = store.db.ExecContext(ctx, "DROP TABLE dropped")
+		require.NoError(t, err)
+
+		_, err = table.CreateIndex(ctx, "$.id")
+		require.ErrorContains(t, err, "failed to create index idx_dropped_id")
+	})
+}
+
+// TestTable_QueryManyEmptyCombinators is a regression test: Or() with no
+// clauses rendered the same always-true condition as And(), so an Or built
+// from an empty list selected every row instead of none.
+func TestTable_QueryManyEmptyCombinators(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+	helperInsertFoos(ctx, t, table.Insert, 1, 2)
+
+	tests := []struct {
+		name   string
+		clause Clause
+		want   []int
+	}{
+		{"And() matches every row", And(), []int{1, 2}},
+		{"Or() matches no row", Or(), []int{}},
+		{"an empty Or adds nothing to an Or", Or(Or(), Equal("$.id", 2)), []int{2}},
+		{"an empty And adds nothing to an And", And(And(), Equal("$.id", 2)), []int{2}},
+		{"an empty Or inside an And matches nothing", And(Or(), Equal("$.id", 2)), []int{}},
+	}
+
+	for _, test := range tests {
+		got, err := table.QueryMany(ctx, test.clause)
+		require.NoError(t, err, test.name)
+		assert.Equal(t, test.want, fooIDs(got), test.name)
+	}
 }

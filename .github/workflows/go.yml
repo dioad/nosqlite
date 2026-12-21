@@ -6,33 +6,55 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
 
   test:
-    name: Vet and Test
+    name: Verify
     runs-on: ubuntu-latest
 
     steps:
     - name: Check out code into the Go module directory
       uses: actions/checkout@v4
 
-    - name: Set up Go 1.x
-      uses: actions/setup-go@v2
+    - name: Set up Go
+      uses: actions/setup-go@v5
       with:
         go-version-file: 'go.mod'
-      id: go
 
-    - name: Get dependencies
+    # The same checks as `make verify`, but failing on a diff where the
+    # Makefile would rewrite files.
+    - name: Check formatting
       run: |
-        go get -v -t -d ./...
+        unformatted="$(gofmt -l .)"
+        if [ -n "${unformatted}" ]; then
+          echo "Files need gofmt:"
+          echo "${unformatted}"
+          exit 1
+        fi
+
+    - name: Check go fix
+      run: |
+        go fix ./...
+        git diff --exit-code
+
+    - name: Build
+      run: go build ./...
 
     - name: Vet
+      run: go vet ./...
+
+    - name: Lint
+      uses: golangci/golangci-lint-action@v8
+      with:
+        version: v2.16.0
+
+    - name: Gosec
       run: |
-        go vet ./...
+        go install github.com/securego/gosec/v2/cmd/gosec@latest
+        gosec ./...
 
     - name: Test
-      run: go test -v ./...
-
-    - name: Test Race Conditions
-      run: go test -race -v ./...
-
+      run: go test -race ./...

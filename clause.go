@@ -3,8 +3,6 @@ package nosqlite
 import (
 	"fmt"
 	"strings"
-
-	"golang.org/x/exp/constraints"
 )
 
 type operator string
@@ -26,12 +24,34 @@ var (
 	orCombinator  combinator = "OR"
 )
 
+// identity is the condition that combining no clauses with c yields: true
+// for AND, as every one of no conditions holds, and false for OR, as none of
+// no conditions does. It is to AND and OR what 1 and 0 are to * and +.
+func (c combinator) identity() string {
+	if c == orCombinator {
+		return "(1 = 0)"
+	}
+
+	return "(1 == 1)"
+}
+
+// number is every integer and floating-point type, including named types
+// based on one.
 type number interface {
-	constraints.Integer | constraints.Float
+	~int | ~int8 | ~int16 | ~int32 | ~int64 |
+		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr |
+		~float32 | ~float64
 }
 
 // Clause represents a query condition that can be converted to SQL.
 // It provides a fluent interface for combining multiple conditions using AND and OR operators.
+//
+// Clauses built by this package's constructors (Equal, In, And and so on)
+// never put a caller's value into the SQL text. Clause can also be
+// implemented outside this package, but the SQL such an implementation
+// returns from Clause() is inserted into every statement as is: it must
+// refer only to the data column, and must not contain caller data, which
+// belongs in Values().
 type Clause interface {
 	// Clause returns the SQL representation of the condition, using '?' as
 	// placeholders for comparison values, and for the JSON field path too
@@ -93,7 +113,7 @@ type combinatorClause struct {
 
 func (c *combinatorClause) Clause() string {
 	if len(c.clauses) == 0 {
-		return "(1 == 1)"
+		return c.combinator.identity()
 	}
 	joiner := fmt.Sprintf(" %s ", string(c.combinator))
 
@@ -101,7 +121,6 @@ func (c *combinatorClause) Clause() string {
 }
 
 func (c *combinatorClause) Values() []any {
-	// valuesOne := slices.Clone(c.clauseOne.Values())
 	return c.values
 }
 
@@ -133,12 +152,15 @@ func combine(combinator combinator, clauses ...Clause) Clause {
 }
 
 // And returns a Clause that combines multiple clauses with an AND operator.
-// If no clauses are provided, it returns a clause that always evaluates to true.
+// With no clauses it matches every document, as every one of no conditions
+// holds; All is And().
 func And(clauses ...Clause) Clause {
 	return combine(andCombinator, clauses...)
 }
 
 // Or returns a Clause that combines multiple clauses with an OR operator.
+// With no clauses it matches no document, as none of no conditions holds, so
+// an Or built from an empty list selects nothing rather than everything.
 func Or(clauses ...Clause) Clause {
 	return combine(orCombinator, clauses...)
 }
@@ -362,7 +384,10 @@ func (c *containsCondition) singleClause() string {
 }
 
 func (c *containsCondition) Clause() string {
-	if len(c.values) == 1 {
+	switch len(c.values) {
+	case 0:
+		return c.combinator.identity()
+	case 1:
 		return c.singleClause()
 	}
 	clauses := make([]string, len(c.values))
@@ -420,11 +445,13 @@ func newContainsCondition[T string | number | bool](field string, combinator com
 }
 
 // ContainsAll returns a Clause that checks if a JSON array field contains all the given values.
+// With no values it matches every document, as And() does.
 func ContainsAll[T string | number | bool](field string, values ...T) Clause {
 	return andCondition(field, values)
 }
 
 // ContainsAny returns a Clause that checks if a JSON array field contains any of the given values.
+// With no values it matches no document.
 func ContainsAny[T string | number | bool](field string, values ...T) Clause {
 	return orCondition(field, values)
 }

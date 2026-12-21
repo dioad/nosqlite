@@ -2,7 +2,6 @@ package nosqlite
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,10 +66,10 @@ func fieldExpressions(fields []string) []string {
 }
 
 // validateKeyFields checks fields as validateIndexFields does, and also
-// requires at least one.
+// requires at least one, as every index and key needs.
 func validateKeyFields(fields []string) error {
 	if len(fields) == 0 {
-		return errors.New("at least one key field is required")
+		return errors.New("at least one field is required")
 	}
 
 	return validateIndexFields(fields)
@@ -89,12 +88,10 @@ func keyNotNull(expressions []string) string {
 
 // duplicateKeyCountQuery counts the keys that more than one row shares.
 func duplicateKeyCountQuery(tableName string, expressions []string) string {
-	// #nosec G201 -- tableName is derived from the Go type name via
-	// tableName[T]() or was checked against validTableName by NewNamedTable;
-	// expressions are built from fields checked by validateIndexFields
+	// #nosec G201 -- see quoteIdent
 	return fmt.Sprintf(
-		"SELECT COUNT(*) FROM (SELECT 1 FROM `%s` WHERE %s GROUP BY %s HAVING COUNT(*) > 1)",
-		tableName, keyNotNull(expressions), strings.Join(expressions, ", "),
+		"SELECT COUNT(*) FROM (SELECT 1 FROM %s WHERE %s GROUP BY %s HAVING COUNT(*) > 1)",
+		quoteIdent(tableName), keyNotNull(expressions), strings.Join(expressions, ", "),
 	)
 }
 
@@ -108,10 +105,10 @@ func upsertByKeyQuery(tableName string, expressions []string) string {
 		keyOfValue[i] = strings.Replace(expression, "data->>", "v->>", 1)
 	}
 
-	// #nosec G201 -- see duplicateKeyCountQuery
+	// #nosec G201 -- see quoteIdent
 	return fmt.Sprintf(
-		"INSERT INTO `%s` (data) SELECT v FROM (SELECT ? AS v) WHERE %s ON CONFLICT (%s) DO UPDATE SET data = excluded.data",
-		tableName, keyNotNull(keyOfValue), strings.Join(expressions, ", "),
+		"INSERT INTO %s (data) SELECT v FROM (SELECT ? AS v) WHERE %s ON CONFLICT (%s) DO UPDATE SET data = excluded.data",
+		quoteIdent(tableName), keyNotNull(keyOfValue), strings.Join(expressions, ", "),
 	)
 }
 
@@ -119,13 +116,15 @@ func upsertByKeyQuery(tableName string, expressions []string) string {
 // CreateIndex would create on the same fields, so that CREATE ... IF NOT
 // EXISTS never mistakes one for the other.
 func (n *Table[T]) uniqueIndexName(fields ...string) string {
-	return "u" + constructIndexName(n.Name, fields...)
+	return "u" + constructIndexName(n.name, fields...)
 }
 
 // CreateUniqueIndex creates a unique index on the given fields of the
 // document, so the database rejects any write that would give two rows the
 // same key, and returns the index's name. Several fields form one composite
-// key. It does nothing if the index already exists.
+// key. It does nothing if the index already exists. The name is normally
+// uidx_<table>_<fields>, with a hash suffix when that name is held by a
+// different index, as for CreateIndex.
 //
 // Rows where any key field is missing or null are not constrained: any
 // number of them may exist.
@@ -147,20 +146,18 @@ func (n *Table[T]) CreateUniqueIndex(ctx context.Context, fields ...string) (str
 	indexName := n.uniqueIndexName(fields...)
 	expressions := fieldExpressions(fields)
 
-	// #nosec G201 -- see duplicateKeyCountQuery; indexName is built from the
-	// same validated table name and fields
-	statement := fmt.Sprintf("CREATE UNIQUE INDEX IF NOT EXISTS `%s` ON `%s` (%s)", indexName, n.Name, strings.Join(expressions, ", "))
-	_, err := n.store.db.ExecContext(ctx, statement)
+	spec := indexSpec{unique: true, table: n.name, expressions: expressions}
+	created, err := ensureIndex(ctx, n.store.db, indexName, spec)
 	if err == nil {
-		return indexName, nil
+		return created, nil
 	}
 	if !isUniqueViolation(err) {
-		return "", fmt.Errorf("failed to create unique index %s: %w", indexName, err)
+		return "", err
 	}
 
 	var shared int64
-	if countErr := n.store.db.QueryRowContext(ctx, duplicateKeyCountQuery(n.Name, expressions)).Scan(&shared); countErr != nil {
-		return "", fmt.Errorf("failed to create unique index %s: %w: %w", indexName, ErrDuplicateKey, err)
+	if countErr := n.store.db.QueryRowContext(ctx, duplicateKeyCountQuery(n.name, expressions)).Scan(&shared); countErr != nil {
+		return "", fmt.Errorf("%w: %w", ErrDuplicateKey, err)
 	}
 
 	return "", fmt.Errorf("failed to create unique index %s: %d keys are shared by more than one row: %w", indexName, shared, ErrDuplicateKey)
@@ -181,10 +178,10 @@ func (n *Table[T]) DeleteAllButNewestPerKey(ctx context.Context, fields ...strin
 	}
 
 	expressions := fieldExpressions(fields)
-	// #nosec G201 -- see duplicateKeyCountQuery
+	// #nosec G201 -- see quoteIdent
 	statement := fmt.Sprintf(
-		"DELETE FROM `%s` WHERE %s AND rowid NOT IN (SELECT MAX(rowid) FROM `%s` WHERE %s GROUP BY %s)",
-		n.Name, keyNotNull(expressions), n.Name, keyNotNull(expressions), strings.Join(expressions, ", "),
+		"DELETE FROM %[1]s WHERE %[2]s AND rowid NOT IN (SELECT MAX(rowid) FROM %[1]s WHERE %[2]s GROUP BY %[3]s)",
+		quoteIdent(n.name), keyNotNull(expressions), strings.Join(expressions, ", "),
 	)
 	result, err := n.store.db.ExecContext(ctx, statement)
 	if err != nil {
@@ -199,14 +196,8 @@ func (n *Table[T]) DeleteAllButNewestPerKey(ctx context.Context, fields ...strin
 	return deleted, nil
 }
 
-// execer is the subset of *sql.DB and *sql.Tx that upsertByKey uses, so it
-// can run on the store's connection pool or inside a transaction.
-type execer interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-}
-
-// upsertByKey runs UpsertByKey's statement through db.
-func upsertByKey[T any](ctx context.Context, db execer, tableName string, newVal T, fields []string) error {
+// upsertByKey runs UpsertByKey's statement.
+func (o tableOps[T]) upsertByKey(ctx context.Context, newVal T, fields []string) error {
 	if err := validateKeyFields(fields); err != nil {
 		return err
 	}
@@ -216,10 +207,10 @@ func upsertByKey[T any](ctx context.Context, db execer, tableName string, newVal
 		return fmt.Errorf("failed to marshal data: %w", err)
 	}
 
-	result, err := db.ExecContext(ctx, upsertByKeyQuery(tableName, fieldExpressions(fields)), string(b))
+	result, err := o.db.ExecContext(ctx, upsertByKeyQuery(o.name, fieldExpressions(fields)), string(b))
 	if err != nil {
 		if strings.Contains(err.Error(), noUniqueIndexMessage) {
-			return fmt.Errorf("upsert into %s by %v: %w", tableName, fields, ErrNoUniqueIndex)
+			return fmt.Errorf("upsert into %s by %v: %w", o.name, fields, ErrNoUniqueIndex)
 		}
 
 		return writeError("upsert", err)
@@ -230,7 +221,7 @@ func upsertByKey[T any](ctx context.Context, db execer, tableName string, newVal
 		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 	if written == 0 {
-		return fmt.Errorf("upsert into %s by %v: %w", tableName, fields, ErrMissingKey)
+		return fmt.Errorf("upsert into %s by %v: %w", o.name, fields, ErrMissingKey)
 	}
 
 	return nil
@@ -249,11 +240,11 @@ func upsertByKey[T any](ctx context.Context, db execer, tableName string, newVal
 // Unlike Upsert it does not report whether it inserted, since SQLite gives a
 // single upsert statement no way to say.
 func (n *Table[T]) UpsertByKey(ctx context.Context, newVal T, fields ...string) error {
-	return upsertByKey(ctx, n.store.db, n.Name, newVal, fields)
+	return n.ops().upsertByKey(ctx, newVal, fields)
 }
 
 // UpsertByKey stores newVal as the row whose key fields equal newVal's own,
 // within the transaction. See Table.UpsertByKey.
 func (t *TableWithTx[T]) UpsertByKey(ctx context.Context, newVal T, fields ...string) error {
-	return upsertByKey(ctx, t.tx.tx, t.name, newVal, fields)
+	return t.ops().upsertByKey(ctx, newVal, fields)
 }

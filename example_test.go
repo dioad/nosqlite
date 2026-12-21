@@ -329,7 +329,7 @@ func runNamedTableExample() (err error) {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s holds %d row\n", accounts.Name, n)
+	fmt.Printf("%s holds %d row\n", accounts.TableName(), n)
 
 	return nil
 }

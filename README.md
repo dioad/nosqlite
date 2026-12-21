@@ -95,6 +95,15 @@ func main() {
 }
 ```
 
+## In-memory stores
+
+`NewStore(ctx, ":memory:")` works, but each SQLite connection to an
+in-memory database gets its own empty database, so `NewStore` limits such a
+store to one connection. Operations run one at a time, and an open
+`Transaction` holds the connection: a `Table` call made outside it waits until
+the transaction ends, and waits forever if made by the goroutine that should
+end it. Use a file in a temporary directory when that matters.
+
 ## Table names
 
 `NewTable[T]` names the table after `T`'s package and type: `main.User`
@@ -112,6 +121,13 @@ The name must be a letter or underscore followed by letters, digits and
 underscores. Anything else returns `ErrInvalidTableName`. `ExampleNewNamedTable`
 in `example_test.go` runs this.
 
+`NewNamedTable` is also the better choice for anonymous struct types and
+instantiated generic types, whose derived names spell out their fields or
+type arguments, and it is required for interface types, from which
+`NewTable` cannot derive a name. `Table.TableName()` returns the name a table
+was created with; the exported `Name` field is deprecated, and changing it has
+no effect.
+
 ## Querying API
 
 `nosqlite` provides a rich set of clauses for querying your data:
@@ -125,8 +141,8 @@ in `example_test.go` runs this.
 - `Like(field, pattern)`
 - `True(field)`, `False(field)`
 - `Contains(field, value)`
-- `ContainsAll(field, values...)`
-- `ContainsAny(field, values...)`
+- `ContainsAll(field, values...)`: with no values, matches every document
+- `ContainsAny(field, values...)`: with no values, matches no document
 - `IsNull(field)`: the field is absent or JSON `null`
 - `IsNotNull(field)`: the field is present and not `null`
 
@@ -141,6 +157,25 @@ clause := nosqlite.Or(
     ),
 )
 ```
+
+With no clauses, `And()` matches every document (it is what `All()` uses)
+and `Or()` matches none, so an `Or` built from an empty list selects nothing
+rather than everything. Before this was fixed, `Or()` matched every document.
+
+`QueryOne` returns the oldest matching document (by insertion order) when
+several match, or `nil` when none does.
+
+## Indexes
+
+`CreateIndex(ctx, fields...)` and `CreateUniqueIndex(ctx, fields...)` index
+JSON fields and return the index's name, normally `idx_<table>_<fields>` (or
+`uidx_...` for a unique index). Distinct field lists can map to the same
+readable name, for example `("a", "b_c")` and `("a_b", "c")`, or names that
+differ only in case, so when the name is already held by a different index
+the new one gets a short hash suffix instead. Calling either again finds the
+existing index. If no name can be used, the error wraps `ErrIndexConflict`.
+Query clauses use an index when they name a field exactly as it was indexed,
+for example `$.name` for an index created on `$.name`.
 
 ## Cursor Paging and Retention
 
@@ -189,6 +224,13 @@ stay valid (a `Delete` followed by an `Insert` would move it to the end). If
 the clause matches more than one row, nothing changes and the error wraps
 `ErrMultipleMatches`. `TableWithTx.Upsert` does the same inside a transaction
 of your own. `ExampleTable_Upsert` is a runnable version.
+
+The value must itself satisfy the clause: `floor.Consumer` above must be
+`"billing"`. Otherwise the stored row would not match the clause, and every
+later `Upsert` with it would insert another row, so `Upsert` changes nothing
+and returns an error wrapping `ErrValueDoesNotMatchClause`. Watch for type
+mismatches: `Equal("$.id", "1")` does not match a stored number `1`.
+`UpsertByKey` reads the key from the value, so it cannot have this problem.
 
 ## Unique Keys
 
