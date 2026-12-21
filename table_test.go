@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	_ "github.com/glebarez/go-sqlite/compat"
 	"github.com/stretchr/testify/assert"
@@ -1212,4 +1213,68 @@ func TestTableWithTx_Upsert(t *testing.T) {
 	all, err := table.All(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, []Foo{{ID: 1, Name: "dup"}, {ID: 2, Name: "dup"}, {ID: 3, Name: "newer"}}, all)
+}
+
+// TestTable_Upsert_HoldsWriteLockUntilInsert pins the guarantee the
+// concurrent test above can only sample: a second Upsert of the same key
+// cannot run between the first one deciding to insert and inserting. It
+// holds the first Upsert in that window and starts a second. If Upsert did
+// not hold the write lock across the window, the second would also find no
+// row and insert, leaving two.
+func TestTable_Upsert_HoldsWriteLockUntilInsert(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+
+	inWindow := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	table.beforeUpsertInsert = func() {
+		// Only the first Upsert to reach the window is held.
+		once.Do(func() {
+			close(inWindow)
+			<-release
+		})
+	}
+
+	type outcome struct {
+		inserted bool
+		err      error
+	}
+	first := make(chan outcome, 1)
+	go func() {
+		inserted, err := table.Upsert(ctx, Equal("$.id", 1), Foo{ID: 1, Name: "first"})
+		first <- outcome{inserted, err}
+	}()
+	<-inWindow
+
+	second := make(chan outcome, 1)
+	go func() {
+		inserted, err := table.Upsert(ctx, Equal("$.id", 1), Foo{ID: 1, Name: "second"})
+		second <- outcome{inserted, err}
+	}()
+
+	// The second Upsert should wait on the write lock. Give it time to finish
+	// if it wrongly does not, so that the failure shows as two rows below.
+	select {
+	case got := <-second:
+		second <- got
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+
+	firstGot := <-first
+	require.NoError(t, firstGot.err)
+	assert.True(t, firstGot.inserted, "the first Upsert should insert")
+
+	secondGot := <-second
+	require.NoError(t, secondGot.err)
+	assert.False(t, secondGot.inserted, "the second Upsert should replace the first one's row")
+
+	all, err := table.All(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []Foo{{ID: 1, Name: "second"}}, all)
 }
