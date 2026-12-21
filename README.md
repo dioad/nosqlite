@@ -206,6 +206,13 @@ the clause matches more than one row, nothing changes and the error wraps
 `ErrMultipleMatches`. `TableWithTx.Upsert` does the same inside a transaction
 of your own. `ExampleTable_Upsert` is a runnable version.
 
+The value must itself satisfy the clause: `floor.Consumer` above must be
+`"billing"`. Otherwise the stored row would not match the clause, and every
+later `Upsert` with it would insert another row, so `Upsert` changes nothing
+and returns an error wrapping `ErrValueDoesNotMatchClause`. Watch for type
+mismatches: `Equal("$.id", "1")` does not match a stored number `1`.
+`UpsertByKey` reads the key from the value, so it cannot have this problem.
+
 ## Unique Keys
 
 `CreateUniqueIndex` makes one or more fields a unique key, so the database

@@ -1345,3 +1345,82 @@ func TestTable_ChangingNameHasNoEffect(t *testing.T) {
 	assert.Equal(t, uint64(1), count)
 	assert.Equal(t, "foos", table.TableName())
 }
+
+// TestTable_Upsert_ValueMustMatchClause is a regression test: Upsert used to
+// store a value its own clause did not match, so the next Upsert with that
+// clause found nothing and inserted again, adding a row on every call.
+func TestTable_Upsert_ValueMustMatchClause(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		existing []Foo
+		clause   Clause
+		newVal   Foo
+	}{
+		{
+			name:   "insert of a value with a different key",
+			clause: Equal("$.id", 7),
+			newVal: Foo{ID: 8},
+		},
+		{
+			name:   "insert where the clause compares a number as a string",
+			clause: Equal("$.id", "7"),
+			newVal: Foo{ID: 7},
+		},
+		{
+			name:     "update that would move the row away from the clause",
+			existing: []Foo{{ID: 7, Name: "seven"}},
+			clause:   Equal("$.id", 7),
+			newVal:   Foo{ID: 8, Name: "eight"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			store := helperOpenStore(t)
+			defer helperCloseStore(t, store)
+			table := helperTable[Foo](ctx, t, store)
+			for _, foo := range test.existing {
+				require.NoError(t, table.Insert(ctx, foo))
+			}
+
+			for range 2 {
+				_, err := table.Upsert(ctx, test.clause, test.newVal)
+				require.ErrorIs(t, err, ErrValueDoesNotMatchClause)
+			}
+
+			all, err := table.All(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, append([]Foo{}, test.existing...), all, "nothing may change")
+		})
+	}
+}
+
+func TestTableWithTx_Upsert_ValueMustMatchClauseLeavesTxUsable(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+
+	tx, err := store.Begin(ctx)
+	require.NoError(t, err)
+	withTx := table.WithTransaction(tx)
+
+	_, err = withTx.Upsert(ctx, Equal("$.id", 1), Foo{ID: 2})
+	require.ErrorIs(t, err, ErrValueDoesNotMatchClause)
+
+	inserted, err := withTx.Upsert(ctx, Equal("$.id", 1), Foo{ID: 1})
+	require.NoError(t, err)
+	assert.True(t, inserted)
+	require.NoError(t, tx.Commit())
+
+	all, err := table.All(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []Foo{{ID: 1}}, all)
+}

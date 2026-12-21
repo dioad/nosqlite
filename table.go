@@ -110,6 +110,41 @@ func scanRowIDRows[T any](rows *sql.Rows, afterRowID int64) ([]T, int64, error) 
 // one row, so there is no single row to replace.
 var ErrMultipleMatches = errors.New("clause matches more than one row")
 
+// ErrValueDoesNotMatchClause is returned by Upsert when the value it would
+// store does not itself satisfy the clause. Storing it would leave no row
+// for the clause to find, so the next Upsert with the same clause would
+// insert again, adding a row on every call.
+var ErrValueDoesNotMatchClause = errors.New("value does not match the upsert clause")
+
+// valueMatchesQuery builds the statement that evaluates clauseSQL against a
+// value that has not been stored: clauses only refer to the data column, so
+// a one-row subquery with the value as data stands in for the table. Its
+// parameters are the value's JSON, then clause.Values().
+func valueMatchesQuery(clauseSQL string) string {
+	// #nosec G201 -- see upsertUpdateQuery
+	return "SELECT COUNT(*) FROM (SELECT ? AS data) WHERE " + clauseSQL
+}
+
+// upsertValue marshals newVal for Upsert, and checks that clause matches it,
+// returning an error wrapping ErrValueDoesNotMatchClause when it does not.
+func (o tableOps[T]) upsertValue(ctx context.Context, clause Clause, newVal T) (string, error) {
+	b, err := json.Marshal(newVal)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal data: %w", err)
+	}
+
+	var matches int64
+	params := append([]any{string(b)}, clause.Values()...)
+	if err := o.db.QueryRowContext(ctx, valueMatchesQuery(clause.Clause()), params...).Scan(&matches); err != nil {
+		return "", fmt.Errorf("failed to match value against clause: %w", err)
+	}
+	if matches == 0 {
+		return "", fmt.Errorf("upsert into %s: %w", o.name, ErrValueDoesNotMatchClause)
+	}
+
+	return string(b), nil
+}
+
 // upsertUpdateQuery builds the UPDATE statement Upsert runs first. It
 // replaces the data of the row clauseSQL matches, but only when exactly one
 // row matches: the subquery counts matches, stopping at two. Its parameters
@@ -208,21 +243,22 @@ func (t *TableWithTx[T]) Update(ctx context.Context, clause Clause, newVal T) er
 // newVal as a new row when none matches, within the transaction. It reports
 // whether it inserted. See Table.Upsert.
 //
-// When clause matches more than one row, Upsert changes nothing and returns
-// an error wrapping ErrMultipleMatches; the transaction is left usable.
+// When clause matches more than one row, or newVal does not satisfy clause,
+// Upsert changes nothing and returns an error wrapping ErrMultipleMatches or
+// ErrValueDoesNotMatchClause; the transaction is left usable.
 //
 //nolint:nonamedreturns // inserted is named to document what the bool means.
 func (t *TableWithTx[T]) Upsert(ctx context.Context, clause Clause, newVal T) (inserted bool, err error) {
-	b, err := json.Marshal(newVal)
+	data, err := t.ops().upsertValue(ctx, clause, newVal)
 	if err != nil {
-		return false, fmt.Errorf("failed to marshal data: %w", err)
+		return false, err
 	}
 
 	clauseSQL := clause.Clause()
 	values := clause.Values()
 
 	params := make([]any, 0, 1+2*len(values))
-	params = append(params, string(b))
+	params = append(params, data)
 	params = append(params, values...)
 	params = append(params, values...)
 	db := t.ops().db
@@ -252,7 +288,7 @@ func (t *TableWithTx[T]) Upsert(ctx context.Context, clause Clause, newVal T) (i
 		t.beforeUpsertInsert()
 	}
 
-	_, err = db.ExecContext(ctx, fmt.Sprintf("%s %s (data) VALUES (?)", "INSERT INTO", quoteIdent(t.name)), string(b))
+	_, err = db.ExecContext(ctx, fmt.Sprintf("%s %s (data) VALUES (?)", "INSERT INTO", quoteIdent(t.name)), data)
 	if err != nil {
 		return false, writeError("insert", err)
 	}
@@ -602,7 +638,12 @@ func (n *Table[T]) Update(ctx context.Context, clause Clause, newVal T) error {
 // cannot insert a duplicate.
 //
 // It is an error for clause to match more than one row: Upsert then changes
-// nothing and returns an error wrapping ErrMultipleMatches. Use
+// nothing and returns an error wrapping ErrMultipleMatches. It is also an
+// error for newVal not to satisfy clause, for example Equal("$.id", "1") with
+// a newVal whose id is the number 1: the stored row would not match clause,
+// so every later Upsert with it would insert another row. Upsert then
+// changes nothing and returns an error wrapping ErrValueDoesNotMatchClause.
+// Use
 // TableWithTx.Upsert to upsert inside a transaction of your own.
 //
 //nolint:nonamedreturns // inserted is named to document what the bool means.
