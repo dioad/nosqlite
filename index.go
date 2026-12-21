@@ -33,12 +33,12 @@ func (s indexSpec) keyword() string {
 
 // tail is the part of the CREATE INDEX statement after the index name.
 func (s indexSpec) tail() string {
-	return fmt.Sprintf(" ON `%s` (%s)", s.table, strings.Join(s.expressions, ", "))
+	return fmt.Sprintf(" ON %s (%s)", quoteIdent(s.table), strings.Join(s.expressions, ", "))
 }
 
 // statement renders the CREATE INDEX statement for s under name.
 func (s indexSpec) statement(name string) string {
-	return fmt.Sprintf("%s IF NOT EXISTS `%s`%s", s.keyword(), name, s.tail())
+	return fmt.Sprintf("%s IF NOT EXISTS %s%s", s.keyword(), quoteIdent(name), s.tail())
 }
 
 // matches reports whether definition, an index's sql as SQLite stores it in

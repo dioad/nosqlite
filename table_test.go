@@ -1278,3 +1278,70 @@ func TestTable_Upsert_HoldsWriteLockUntilInsert(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []Foo{{ID: 1, Name: "second"}}, all)
 }
+
+func TestQuoteIdent(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "`plain`", quoteIdent("plain"))
+	assert.Equal(t, "`a``b`", quoteIdent("a`b"))
+}
+
+// TestNewTable_NameFromTypeWithBacktick is a regression test: table names
+// were interpolated between backticks without escaping, so a type whose
+// string form contains a backtick (here via an interpreted-string struct
+// tag) broke out of the quoting and NewTable failed with a syntax error.
+func TestNewTable_NameFromTypeWithBacktick(t *testing.T) {
+	t.Parallel()
+
+	type tagged = struct {
+		A string "json:\"a\" x:\"`\"" //nolint:tagalign // an interpreted string, so the tag can hold a backtick
+	}
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+
+	table, err := NewTable[tagged](ctx, store)
+	require.NoError(t, err)
+	assert.Contains(t, table.TableName(), "`")
+
+	require.NoError(t, table.Insert(ctx, tagged{A: "x"}))
+	all, err := table.All(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []tagged{{A: "x"}}, all)
+}
+
+// TestNewTable_InterfaceType is a regression test: NewTable[any] used to
+// panic on a nil reflect.Type.
+func TestNewTable_InterfaceType(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+
+	_, err := NewTable[any](ctx, store)
+	require.ErrorIs(t, err, ErrInvalidTableName)
+}
+
+// TestTable_ChangingNameHasNoEffect is a regression test: Name is exported,
+// and every operation used to interpolate it, so changing it after
+// NewNamedTable validated the original bypassed that validation.
+func TestTable_ChangingNameHasNoEffect(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+
+	table, err := NewNamedTable[Foo](ctx, store, "foos")
+	require.NoError(t, err)
+
+	table.Name = "foos` WHERE 1=1; --"
+	require.NoError(t, table.Insert(ctx, Foo{ID: 1}))
+
+	count, err := table.Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), count)
+	assert.Equal(t, "foos", table.TableName())
+}

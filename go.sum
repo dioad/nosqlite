@@ -1,5 +1,3 @@
-github.com/dioad/reflect v0.1.0 h1:VJWgtGmdYKojCmSzK+0jSwmMUisi4/jFJP0k8Veu15U=
-github.com/dioad/reflect v0.1.0/go.mod h1:exD5EoVfzdMb78hPQMp2rhrDAa7JCsS8EcWOV864gpE=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/glebarez/go-sqlite v1.23.0 h1:FyhIq4jqmgphQAUlY79zPldYGwISEZikaDfhiGWkkaI=

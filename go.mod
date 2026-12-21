@@ -3,7 +3,6 @@ module github.com/dioad/nosqlite
 go 1.27.0
 
 require (
-	github.com/dioad/reflect v0.1.0
 	github.com/glebarez/go-sqlite v1.23.0
 	github.com/stretchr/testify v1.12.1
 	golang.org/x/exp v0.0.0-20261113113407-e3970619a1a4

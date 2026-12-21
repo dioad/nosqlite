@@ -9,10 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"regexp"
 	"strings"
-
-	"github.com/dioad/reflect"
 )
 
 // paginationQuery builds the SELECT statement shared by Table and
@@ -31,7 +30,7 @@ func paginationQuery(tableName, clauseSQL string, limit, offset uint64) string {
 	// tableName[T]() or was checked against validTableName by NewNamedTable; clauseSQL comes from clause.Clause(), which embeds no
 	// caller data at all, only "?" placeholders, with every field path and
 	// value passed as a bound parameter via clause.Values()
-	query := fmt.Sprintf("SELECT data FROM `%s` WHERE %s ORDER BY rowid", tableName, clauseSQL)
+	query := fmt.Sprintf("SELECT data FROM %s WHERE %s ORDER BY rowid", quoteIdent(tableName), clauseSQL)
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
 	} else {
@@ -57,8 +56,8 @@ func paginationQuery(tableName, clauseSQL string, limit, offset uint64) string {
 func deleteAllButNewestQuery(tableName string) string {
 	// #nosec G201 -- tableName is derived from the Go type name via tableName[T]()
 	return fmt.Sprintf(
-		"DELETE FROM `%[1]s` WHERE rowid <= (SELECT rowid FROM `%[1]s` ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
-		tableName,
+		"DELETE FROM %[1]s WHERE rowid <= (SELECT rowid FROM %[1]s ORDER BY rowid DESC LIMIT 1 OFFSET ?)",
+		quoteIdent(tableName),
 	)
 }
 
@@ -69,7 +68,7 @@ func queryAfterQuery(tableName, clauseSQL string, limit uint64) string {
 	// #nosec G201 -- tableName is derived from the Go type name via
 	// tableName[T](); clauseSQL comes from clause.Clause(), which embeds only
 	// "?" placeholders and validated field-path literals
-	query := fmt.Sprintf("SELECT rowid, data FROM `%s` WHERE rowid > ? AND %s ORDER BY rowid", tableName, clauseSQL)
+	query := fmt.Sprintf("SELECT rowid, data FROM %s WHERE rowid > ? AND %s ORDER BY rowid", quoteIdent(tableName), clauseSQL)
 	if limit > 0 {
 		query += fmt.Sprintf(" LIMIT %d", limit)
 	}
@@ -125,8 +124,8 @@ func upsertUpdateQuery(tableName, clauseSQL string) string {
 	// clauseSQL comes from clause.Clause(), whose caller values are all bound
 	// "?" parameters
 	return fmt.Sprintf(
-		"UPDATE `%s` SET data = ? WHERE %s AND (SELECT COUNT(*) FROM (SELECT 1 FROM `%s` WHERE %s LIMIT 2)) = 1",
-		tableName, clauseSQL, tableName, clauseSQL,
+		"UPDATE %[1]s SET data = ? WHERE %[2]s AND (SELECT COUNT(*) FROM (SELECT 1 FROM %[1]s WHERE %[2]s LIMIT 2)) = 1",
+		quoteIdent(tableName), clauseSQL,
 	)
 }
 
@@ -134,7 +133,7 @@ func upsertUpdateQuery(tableName, clauseSQL string) string {
 // matches, stopping at two, which is all Upsert needs to tell none from many.
 func upsertCountQuery(tableName, clauseSQL string) string {
 	// #nosec G201 -- see upsertUpdateQuery
-	return fmt.Sprintf("SELECT COUNT(*) FROM (SELECT 1 FROM `%s` WHERE %s LIMIT 2)", tableName, clauseSQL)
+	return fmt.Sprintf("SELECT COUNT(*) FROM (SELECT 1 FROM %s WHERE %s LIMIT 2)", quoteIdent(tableName), clauseSQL)
 }
 
 // TableWithTx represents a table within the scope of a transaction.
@@ -151,7 +150,7 @@ type TableWithTx[T any] struct {
 func (n *Table[T]) WithTransaction(tx *Transaction) *TableWithTx[T] {
 	return &TableWithTx[T]{
 		tx:                 tx,
-		name:               n.Name,
+		name:               n.name,
 		beforeUpsertInsert: n.beforeUpsertInsert,
 	}
 }
@@ -253,7 +252,7 @@ func (t *TableWithTx[T]) Upsert(ctx context.Context, clause Clause, newVal T) (i
 		t.beforeUpsertInsert()
 	}
 
-	_, err = db.ExecContext(ctx, fmt.Sprintf("%s `%s` (data) VALUES (?)", "INSERT INTO", t.name), string(b))
+	_, err = db.ExecContext(ctx, fmt.Sprintf("%s %s (data) VALUES (?)", "INSERT INTO", quoteIdent(t.name)), string(b))
 	if err != nil {
 		return false, writeError("insert", err)
 	}
@@ -290,8 +289,16 @@ func (t *TableWithTx[T]) Count(ctx context.Context) (uint64, error) {
 type Table[T any] struct {
 	store *Store
 
-	// Name is the name of the table in SQLite.
+	// Name is the name of the table in SQLite, as it was when the Table was
+	// created. Changing it has no effect: every operation uses the name the
+	// Table was created with.
+	//
+	// Deprecated: Use TableName, which cannot be changed.
 	Name string
+
+	// name is the table's name in SQLite, fixed at creation, which every
+	// operation uses.
+	name string
 
 	// beforeUpsertInsert, when set, is called by Upsert after it has decided
 	// to insert and before it does. It is a test hook, always nil outside
@@ -300,12 +307,25 @@ type Table[T any] struct {
 	beforeUpsertInsert func()
 }
 
+// tableName derives the table name NewTable uses from T's type: its package
+// and type name, lowercased, with "." replaced by "_" and one level of
+// pointer removed, so Foo and *Foo share a table.
 func tableName[T any]() string {
-	t, _ := reflect.Name[T]()
+	t := reflect.TypeFor[T]()
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
 
-	nameNoDots := strings.ReplaceAll(t, ".", "_")
+	return strings.ToLower(strings.ReplaceAll(t.String(), ".", "_"))
+}
 
-	return strings.ToLower(nameNoDots)
+// quoteIdent quotes name as a SQL identifier, doubling any backtick in it so
+// that name can never end the quoting early. Every table and index name is
+// interpolated into SQL through quoteIdent, so safety does not depend on how
+// the name was obtained: NewNamedTable validates its name, but a name NewTable
+// derives from a type may contain any character a Go type's string form can.
+func quoteIdent(name string) string {
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
 }
 
 // ErrInvalidTableName is returned by NewNamedTable for a name that is not a
@@ -325,8 +345,16 @@ var validTableName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 //
 // The table is named after T's package and type, so renaming T or moving it
 // to another package opens a different, empty table. Use NewNamedTable when
-// the stored data has to outlive such a refactor.
+// the stored data has to outlive such a refactor. Names derived from
+// anonymous struct types and instantiated generic types include their
+// fields or type arguments, so they are long and change whenever those do;
+// prefer NewNamedTable for such types. T must not be an interface type,
+// which has no name to derive: NewTable returns ErrInvalidTableName.
 func NewTable[T any](ctx context.Context, store *Store) (*Table[T], error) {
+	if reflect.TypeFor[T]().Kind() == reflect.Interface {
+		return nil, fmt.Errorf("%w: cannot derive a table name from an interface type; use NewNamedTable", ErrInvalidTableName)
+	}
+
 	return newTable[T](ctx, store, tableName[T]())
 }
 
@@ -347,6 +375,7 @@ func newTable[T any](ctx context.Context, store *Store, name string) (*Table[T],
 	table := &Table[T]{
 		store: store,
 		Name:  name,
+		name:  name,
 	}
 
 	err := table.CreateTable(ctx)
@@ -400,24 +429,24 @@ func constructIndexName(tableName string, fields ...string) string {
 }
 
 func (n *Table[T]) indexName(fields ...string) string {
-	return constructIndexName(n.Name, fields...)
+	return constructIndexName(n.name, fields...)
+}
+
+// TableName returns the name of the table in SQLite.
+func (n *Table[T]) TableName() string {
+	return n.name
 }
 
 // CreateTable creates the table in the database if it does not already exist.
 func (n *Table[T]) CreateTable(ctx context.Context) error {
-	return n.createTableWithName(ctx, n.Name)
-}
-
-func (n *Table[T]) createTableWithName(ctx context.Context, tableName string) error {
-	createStatement := fmt.Sprintf(createTableSQL, tableName)
-	_, err := n.store.db.ExecContext(ctx, createStatement)
+	_, err := n.store.db.ExecContext(ctx, fmt.Sprintf(createTableSQL, quoteIdent(n.name)))
 
 	return err
 }
 
 // ops returns the table operations, run on the store's connection pool.
 func (n *Table[T]) ops() tableOps[T] {
-	return tableOps[T]{db: n.store.db, name: n.Name}
+	return tableOps[T]{db: n.store.db, name: n.name}
 }
 
 // Count returns the number of items in the table.
@@ -472,7 +501,7 @@ func (n *Table[T]) CreateIndex(ctx context.Context, fields ...string) (string, e
 		return "", err
 	}
 
-	spec := indexSpec{table: n.Name, expressions: fieldExpressions(fields)}
+	spec := indexSpec{table: n.name, expressions: fieldExpressions(fields)}
 
 	return ensureIndex(ctx, n.store.db, n.indexName(fields...), spec)
 }

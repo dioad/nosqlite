@@ -92,8 +92,8 @@ func duplicateKeyCountQuery(tableName string, expressions []string) string {
 	// tableName[T]() or was checked against validTableName by NewNamedTable;
 	// expressions are built from fields checked by validateIndexFields
 	return fmt.Sprintf(
-		"SELECT COUNT(*) FROM (SELECT 1 FROM `%s` WHERE %s GROUP BY %s HAVING COUNT(*) > 1)",
-		tableName, keyNotNull(expressions), strings.Join(expressions, ", "),
+		"SELECT COUNT(*) FROM (SELECT 1 FROM %s WHERE %s GROUP BY %s HAVING COUNT(*) > 1)",
+		quoteIdent(tableName), keyNotNull(expressions), strings.Join(expressions, ", "),
 	)
 }
 
@@ -109,8 +109,8 @@ func upsertByKeyQuery(tableName string, expressions []string) string {
 
 	// #nosec G201 -- see duplicateKeyCountQuery
 	return fmt.Sprintf(
-		"INSERT INTO `%s` (data) SELECT v FROM (SELECT ? AS v) WHERE %s ON CONFLICT (%s) DO UPDATE SET data = excluded.data",
-		tableName, keyNotNull(keyOfValue), strings.Join(expressions, ", "),
+		"INSERT INTO %s (data) SELECT v FROM (SELECT ? AS v) WHERE %s ON CONFLICT (%s) DO UPDATE SET data = excluded.data",
+		quoteIdent(tableName), keyNotNull(keyOfValue), strings.Join(expressions, ", "),
 	)
 }
 
@@ -118,7 +118,7 @@ func upsertByKeyQuery(tableName string, expressions []string) string {
 // CreateIndex would create on the same fields, so that CREATE ... IF NOT
 // EXISTS never mistakes one for the other.
 func (n *Table[T]) uniqueIndexName(fields ...string) string {
-	return "u" + constructIndexName(n.Name, fields...)
+	return "u" + constructIndexName(n.name, fields...)
 }
 
 // CreateUniqueIndex creates a unique index on the given fields of the
@@ -148,7 +148,7 @@ func (n *Table[T]) CreateUniqueIndex(ctx context.Context, fields ...string) (str
 	indexName := n.uniqueIndexName(fields...)
 	expressions := fieldExpressions(fields)
 
-	spec := indexSpec{unique: true, table: n.Name, expressions: expressions}
+	spec := indexSpec{unique: true, table: n.name, expressions: expressions}
 	created, err := ensureIndex(ctx, n.store.db, indexName, spec)
 	if err == nil {
 		return created, nil
@@ -158,7 +158,7 @@ func (n *Table[T]) CreateUniqueIndex(ctx context.Context, fields ...string) (str
 	}
 
 	var shared int64
-	if countErr := n.store.db.QueryRowContext(ctx, duplicateKeyCountQuery(n.Name, expressions)).Scan(&shared); countErr != nil {
+	if countErr := n.store.db.QueryRowContext(ctx, duplicateKeyCountQuery(n.name, expressions)).Scan(&shared); countErr != nil {
 		return "", fmt.Errorf("failed to create unique index %s: %w: %w", indexName, ErrDuplicateKey, err)
 	}
 
@@ -182,8 +182,8 @@ func (n *Table[T]) DeleteAllButNewestPerKey(ctx context.Context, fields ...strin
 	expressions := fieldExpressions(fields)
 	// #nosec G201 -- see duplicateKeyCountQuery
 	statement := fmt.Sprintf(
-		"DELETE FROM `%s` WHERE %s AND rowid NOT IN (SELECT MAX(rowid) FROM `%s` WHERE %s GROUP BY %s)",
-		n.Name, keyNotNull(expressions), n.Name, keyNotNull(expressions), strings.Join(expressions, ", "),
+		"DELETE FROM %[1]s WHERE %[2]s AND rowid NOT IN (SELECT MAX(rowid) FROM %[1]s WHERE %[2]s GROUP BY %[3]s)",
+		quoteIdent(n.name), keyNotNull(expressions), strings.Join(expressions, ", "),
 	)
 	result, err := n.store.db.ExecContext(ctx, statement)
 	if err != nil {

@@ -112,6 +112,13 @@ The name must be a letter or underscore followed by letters, digits and
 underscores. Anything else returns `ErrInvalidTableName`. `ExampleNewNamedTable`
 in `example_test.go` runs this.
 
+`NewNamedTable` is also the better choice for anonymous struct types and
+instantiated generic types, whose derived names spell out their fields or
+type arguments, and it is required for interface types, from which
+`NewTable` cannot derive a name. `Table.TableName()` returns the name a table
+was created with; the exported `Name` field is deprecated, and changing it has
+no effect.
+
 ## Querying API
 
 `nosqlite` provides a rich set of clauses for querying your data:
