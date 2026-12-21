@@ -803,6 +803,10 @@ func (n *Table[T]) Update(ctx context.Context, clause Clause, newVal T) error {
 // cannot both insert: whichever runs second sees the first one's row and
 // replaces it. A replaced row keeps its rowid, unlike a Delete followed by an
 // Insert, so QueryAfter cursors stay valid.
+// That relies on transactions taking the write lock when they begin, which
+// NewStore configures; with a *sql.DB passed to NewStoreWithDB without
+// _txlock=immediate, the loser may instead fail with SQLITE_BUSY, but still
+// cannot insert a duplicate.
 //
 // It is an error for clause to match more than one row: Upsert then changes
 // nothing and returns an error wrapping ErrMultipleMatches. Use
