@@ -166,10 +166,29 @@ func pragmaDSN(cfg storeConfig) string {
 	return dsn
 }
 
+// isInMemory reports whether filePath names an in-memory database rather
+// than a file: ":memory:", "file::memory:", an empty path (a private,
+// temporary database per connection), or a URI with mode=memory.
+func isInMemory(filePath string) bool {
+	return filePath == "" ||
+		strings.HasPrefix(filePath, ":memory:") ||
+		strings.HasPrefix(filePath, "file::memory:") ||
+		strings.Contains(filePath, "mode=memory")
+}
+
 // NewStore creates a new Store with a connection to a SQLite database at the given file path.
 // It also sets some recommended PRAGMAs for performance and concurrency (busy_timeout, synchronous=NORMAL, journal_mode=WAL);
 // use WithBusyTimeout, WithSynchronous, and WithWALAutoCheckpoint to override the tunable ones.
 // ctx bounds the connection setup, including applying the pragmas.
+//
+// An in-memory filePath, such as ":memory:", is supported, but each
+// connection to one sees its own empty database, so NewStore limits the
+// store to a single connection. Operations then run one at a time, and an
+// open Transaction holds that connection: a Table call made outside the
+// transaction waits until it is committed or rolled back, and waits forever
+// if made from the goroutine that must end it. Use a temporary file instead
+// when that matters. journal_mode=WAL does not apply to an in-memory
+// database.
 func NewStore(ctx context.Context, filePath string, opts ...Option) (*Store, error) {
 	cfg := newStoreConfig(opts)
 
@@ -183,6 +202,11 @@ func NewStore(ctx context.Context, filePath string, opts ...Option) (*Store, err
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
+	}
+	if isInMemory(filePath) {
+		// Every connection to an in-memory database gets its own, separate,
+		// empty database, so the pool must never open a second one.
+		db.SetMaxOpenConns(1)
 	}
 
 	store, err := newStoreWithDB(ctx, db, cfg)

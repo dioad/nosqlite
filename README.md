@@ -95,6 +95,15 @@ func main() {
 }
 ```
 
+## In-memory stores
+
+`NewStore(ctx, ":memory:")` works, but each SQLite connection to an
+in-memory database gets its own empty database, so `NewStore` limits such a
+store to one connection. Operations run one at a time, and an open
+`Transaction` holds the connection: a `Table` call made outside it waits until
+the transaction ends, and waits forever if made by the goroutine that should
+end it. Use a file in a temporary directory when that matters.
+
 ## Table names
 
 `NewTable[T]` names the table after `T`'s package and type: `main.User`
