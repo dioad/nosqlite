@@ -3,8 +3,6 @@ package nosqlite
 import (
 	"fmt"
 	"strings"
-
-	"golang.org/x/exp/constraints"
 )
 
 type operator string
@@ -26,8 +24,12 @@ var (
 	orCombinator  combinator = "OR"
 )
 
+// number is every integer and floating-point type, including named types
+// based on one.
 type number interface {
-	constraints.Integer | constraints.Float
+	~int | ~int8 | ~int16 | ~int32 | ~int64 |
+		~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr |
+		~float32 | ~float64
 }
 
 // Clause represents a query condition that can be converted to SQL.
@@ -108,7 +110,6 @@ func (c *combinatorClause) Clause() string {
 }
 
 func (c *combinatorClause) Values() []any {
-	// valuesOne := slices.Clone(c.clauseOne.Values())
 	return c.values
 }
 
