@@ -1509,3 +1509,34 @@ func TestTable_SchemaErrorsNameTheirObject(t *testing.T) {
 		require.ErrorContains(t, err, "failed to create index idx_dropped_id")
 	})
 }
+
+// TestTable_QueryManyEmptyCombinators is a regression test: Or() with no
+// clauses rendered the same always-true condition as And(), so an Or built
+// from an empty list selected every row instead of none.
+func TestTable_QueryManyEmptyCombinators(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+	helperInsertFoos(ctx, t, table.Insert, 1, 2)
+
+	tests := []struct {
+		name   string
+		clause Clause
+		want   []int
+	}{
+		{"And() matches every row", And(), []int{1, 2}},
+		{"Or() matches no row", Or(), []int{}},
+		{"an empty Or adds nothing to an Or", Or(Or(), Equal("$.id", 2)), []int{2}},
+		{"an empty And adds nothing to an And", And(And(), Equal("$.id", 2)), []int{2}},
+		{"an empty Or inside an And matches nothing", And(Or(), Equal("$.id", 2)), []int{}},
+	}
+
+	for _, test := range tests {
+		got, err := table.QueryMany(ctx, test.clause)
+		require.NoError(t, err, test.name)
+		assert.Equal(t, test.want, fooIDs(got), test.name)
+	}
+}

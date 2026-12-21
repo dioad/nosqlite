@@ -256,8 +256,8 @@ func TestContainsCondition_AndOr(t *testing.T) {
 func TestCombinatorClause_Empty(t *testing.T) {
 	t.Parallel()
 
-	c := And()
-	assert.Equal(t, "(1 == 1)", c.Clause())
+	assert.Equal(t, "(1 == 1)", And().Clause())
+	assert.Equal(t, "(1 = 0)", Or().Clause())
 }
 
 // TestClause_NonConformingField locks in the fallback half of jsonField's

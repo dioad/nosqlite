@@ -24,6 +24,17 @@ var (
 	orCombinator  combinator = "OR"
 )
 
+// identity is the condition that combining no clauses with c yields: true
+// for AND, as every one of no conditions holds, and false for OR, as none of
+// no conditions does. It is to AND and OR what 1 and 0 are to * and +.
+func (c combinator) identity() string {
+	if c == orCombinator {
+		return "(1 = 0)"
+	}
+
+	return "(1 == 1)"
+}
+
 // number is every integer and floating-point type, including named types
 // based on one.
 type number interface {
@@ -102,7 +113,7 @@ type combinatorClause struct {
 
 func (c *combinatorClause) Clause() string {
 	if len(c.clauses) == 0 {
-		return "(1 == 1)"
+		return c.combinator.identity()
 	}
 	joiner := fmt.Sprintf(" %s ", string(c.combinator))
 
@@ -141,12 +152,15 @@ func combine(combinator combinator, clauses ...Clause) Clause {
 }
 
 // And returns a Clause that combines multiple clauses with an AND operator.
-// If no clauses are provided, it returns a clause that always evaluates to true.
+// With no clauses it matches every document, as every one of no conditions
+// holds; All is And().
 func And(clauses ...Clause) Clause {
 	return combine(andCombinator, clauses...)
 }
 
 // Or returns a Clause that combines multiple clauses with an OR operator.
+// With no clauses it matches no document, as none of no conditions holds, so
+// an Or built from an empty list selects nothing rather than everything.
 func Or(clauses ...Clause) Clause {
 	return combine(orCombinator, clauses...)
 }
@@ -370,15 +384,11 @@ func (c *containsCondition) singleClause() string {
 }
 
 func (c *containsCondition) Clause() string {
-	switch {
-	case len(c.values) == 1:
+	switch len(c.values) {
+	case 0:
+		return c.combinator.identity()
+	case 1:
 		return c.singleClause()
-	case len(c.values) == 0 && c.combinator == andCombinator:
-		// An array contains every one of no values.
-		return "(1 = 1)"
-	case len(c.values) == 0:
-		// An array contains none of no values.
-		return "(1 = 0)"
 	}
 	clauses := make([]string, len(c.values))
 	for i := range c.values {

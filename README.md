@@ -158,6 +158,10 @@ clause := nosqlite.Or(
 )
 ```
 
+With no clauses, `And()` matches every document (it is what `All()` uses)
+and `Or()` matches none, so an `Or` built from an empty list selects nothing
+rather than everything. Before this was fixed, `Or()` matched every document.
+
 `QueryOne` returns the oldest matching document (by insertion order) when
 several match, or `nil` when none does.
 
