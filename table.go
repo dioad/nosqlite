@@ -282,12 +282,7 @@ func (t *TableWithTx[T]) QueryAfter(ctx context.Context, clause Clause, afterRow
 
 // Count returns the number of items in the table within the transaction.
 func (t *TableWithTx[T]) Count(ctx context.Context) (uint64, error) {
-	c, err := t.ops().count(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("failed to count rows: %w", err)
-	}
-
-	return c, nil
+	return t.ops().count(ctx)
 }
 
 // Table represents a table in the document store.

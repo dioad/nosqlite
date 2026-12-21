@@ -162,11 +162,12 @@ func (o tableOps[T]) queryAfter(ctx context.Context, clause Clause, afterRowID i
 	return scanRowIDRows[T](rows, afterRowID)
 }
 
-// count returns the number of rows in the table. Its error is unwrapped;
-// TableWithTx.Count wraps it.
 func (o tableOps[T]) count(ctx context.Context) (uint64, error) {
 	var c uint64
 	err := o.db.QueryRowContext(ctx, fmt.Sprintf("%s COUNT(*) AS count FROM `%s`", "SELECT", o.name)).Scan(&c)
+	if err != nil {
+		return 0, fmt.Errorf("failed to count rows: %w", err)
+	}
 
-	return c, err
+	return c, nil
 }
