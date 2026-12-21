@@ -2,7 +2,6 @@ package nosqlite
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -199,14 +198,8 @@ func (n *Table[T]) DeleteAllButNewestPerKey(ctx context.Context, fields ...strin
 	return deleted, nil
 }
 
-// execer is the subset of *sql.DB and *sql.Tx that upsertByKey uses, so it
-// can run on the store's connection pool or inside a transaction.
-type execer interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-}
-
-// upsertByKey runs UpsertByKey's statement through db.
-func upsertByKey[T any](ctx context.Context, db execer, tableName string, newVal T, fields []string) error {
+// upsertByKey runs UpsertByKey's statement.
+func (o tableOps[T]) upsertByKey(ctx context.Context, newVal T, fields []string) error {
 	if err := validateKeyFields(fields); err != nil {
 		return err
 	}
@@ -216,10 +209,10 @@ func upsertByKey[T any](ctx context.Context, db execer, tableName string, newVal
 		return fmt.Errorf("failed to marshal data: %w", err)
 	}
 
-	result, err := db.ExecContext(ctx, upsertByKeyQuery(tableName, fieldExpressions(fields)), string(b))
+	result, err := o.db.ExecContext(ctx, upsertByKeyQuery(o.name, fieldExpressions(fields)), string(b))
 	if err != nil {
 		if strings.Contains(err.Error(), noUniqueIndexMessage) {
-			return fmt.Errorf("upsert into %s by %v: %w", tableName, fields, ErrNoUniqueIndex)
+			return fmt.Errorf("upsert into %s by %v: %w", o.name, fields, ErrNoUniqueIndex)
 		}
 
 		return writeError("upsert", err)
@@ -230,7 +223,7 @@ func upsertByKey[T any](ctx context.Context, db execer, tableName string, newVal
 		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 	if written == 0 {
-		return fmt.Errorf("upsert into %s by %v: %w", tableName, fields, ErrMissingKey)
+		return fmt.Errorf("upsert into %s by %v: %w", o.name, fields, ErrMissingKey)
 	}
 
 	return nil
@@ -249,11 +242,11 @@ func upsertByKey[T any](ctx context.Context, db execer, tableName string, newVal
 // Unlike Upsert it does not report whether it inserted, since SQLite gives a
 // single upsert statement no way to say.
 func (n *Table[T]) UpsertByKey(ctx context.Context, newVal T, fields ...string) error {
-	return upsertByKey(ctx, n.store.db, n.Name, newVal, fields)
+	return n.ops().upsertByKey(ctx, newVal, fields)
 }
 
 // UpsertByKey stores newVal as the row whose key fields equal newVal's own,
 // within the transaction. See Table.UpsertByKey.
 func (t *TableWithTx[T]) UpsertByKey(ctx context.Context, newVal T, fields ...string) error {
-	return upsertByKey(ctx, t.tx.tx, t.name, newVal, fields)
+	return t.ops().upsertByKey(ctx, newVal, fields)
 }

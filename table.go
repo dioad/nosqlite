@@ -156,45 +156,19 @@ func (n *Table[T]) WithTransaction(tx *Transaction) *TableWithTx[T] {
 	}
 }
 
+// ops returns the table operations, run within the transaction.
+func (t *TableWithTx[T]) ops() tableOps[T] {
+	return tableOps[T]{db: t.tx.tx, name: t.name}
+}
+
 // Insert adds a new item to the table within the transaction.
 func (t *TableWithTx[T]) Insert(ctx context.Context, data T) error {
-	b, err := json.Marshal(data)
-	if err != nil {
-		return fmt.Errorf("failed to marshal data: %w", err)
-	}
-
-	insertStatement := fmt.Sprintf("%s `%s` (data) VALUES (?)", "INSERT INTO", t.name)
-	_, err = t.tx.Exec(ctx, insertStatement, string(b))
-	if err != nil {
-		return writeError("insert", err)
-	}
-
-	return nil
+	return t.ops().insert(ctx, data)
 }
 
 // QueryOne returns a single item from the table within the transaction.
 func (t *TableWithTx[T]) QueryOne(ctx context.Context, clause Clause) (*T, error) {
-	var data string
-
-	queryStatement := fmt.Sprintf("%s data FROM `%s` WHERE %s LIMIT 1", "SELECT", t.name, clause.Clause())
-	values := clause.Values()
-	row := t.tx.QueryRow(ctx, queryStatement, values...)
-	err := row.Scan(&data)
-	if errors.Is(err, sql.ErrNoRows) {
-		//nolint:nilnil // (nil, nil) is the documented "no match" contract for QueryOne; a sentinel error would be a breaking API change.
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to scan row: %w", err)
-	}
-
-	var result T
-	err = json.Unmarshal([]byte(data), &result)
-	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal data: %w", err)
-	}
-
-	return &result, nil
+	return t.ops().queryOne(ctx, clause)
 }
 
 // QueryMany returns multiple items from the table within the transaction.
@@ -206,52 +180,8 @@ func (t *TableWithTx[T]) QueryMany(ctx context.Context, clause Clause) ([]T, err
 // The limit parameter controls the maximum number of items to return.
 // The offset parameter controls the number of items to skip.
 // If limit is 0, all matching items are returned.
-//
-// err must be named so the deferred rows.Close() below can still reach the
-// caller after a successful, fully-drained iteration; Go requires every
-// result in one list to be named if any is, so results is named too even
-// though the defer never touches it.
-//
-//nolint:nonamedreturns
-func (t *TableWithTx[T]) QueryManyWithPagination(ctx context.Context, clause Clause, limit, offset uint64) (results []T, err error) {
-	var data string
-	results = make([]T, 0)
-
-	queryStatement := paginationQuery(t.name, clause.Clause(), limit, offset)
-
-	rows, err := t.tx.Query(ctx, queryStatement, clause.Values()...)
-	if err != nil {
-		return nil, fmt.Errorf("query execution failed: %w", err)
-	}
-	// Named return values let this actually reach the caller: a bare
-	// unnamed-return version assigning into a local err here would have no
-	// effect, since return statements bind their values before deferred
-	// calls run.
-	defer func() {
-		if closeErr := rows.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
-
-	for rows.Next() {
-		err = rows.Scan(&data)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan row: %w", err)
-		}
-		var result T
-		err = json.Unmarshal([]byte(data), &result)
-		if err != nil {
-			return nil, fmt.Errorf("failed to unmarshal data: %w", err)
-		}
-		results = append(results, result)
-	}
-
-	// Check for errors from iterating over rows
-	if err = rows.Err(); err != nil {
-		return nil, fmt.Errorf("error during row iteration: %w", err)
-	}
-
-	return results, nil
+func (t *TableWithTx[T]) QueryManyWithPagination(ctx context.Context, clause Clause, limit, offset uint64) ([]T, error) {
+	return t.ops().queryManyWithPagination(ctx, clause, limit, offset)
 }
 
 // All returns all items from the table within the transaction.
@@ -263,24 +193,7 @@ func (t *TableWithTx[T]) All(ctx context.Context) ([]T, error) {
 // transaction that match the given clause, like Update, and additionally
 // returns the number of rows affected.
 func (t *TableWithTx[T]) UpdateWithCount(ctx context.Context, clause Clause, newVal T) (int64, error) {
-	b, err := json.Marshal(newVal)
-	if err != nil {
-		return 0, fmt.Errorf("failed to marshal data: %w", err)
-	}
-
-	updateStatement := fmt.Sprintf("%s `%s` SET data = ? WHERE %s", "UPDATE", t.name, clause.Clause())
-	params := append([]any{string(b)}, clause.Values()...)
-	result, err := t.tx.Exec(ctx, updateStatement, params...)
-	if err != nil {
-		return 0, writeError("update", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("failed to get rows affected: %w", err)
-	}
-
-	return rowsAffected, nil
+	return t.ops().updateWithCount(ctx, clause, newVal)
 }
 
 // Update changes one or more items in the table within the transaction.
@@ -313,7 +226,8 @@ func (t *TableWithTx[T]) Upsert(ctx context.Context, clause Clause, newVal T) (i
 	params = append(params, string(b))
 	params = append(params, values...)
 	params = append(params, values...)
-	result, err := t.tx.Exec(ctx, upsertUpdateQuery(t.name, clauseSQL), params...)
+	db := t.ops().db
+	result, err := db.ExecContext(ctx, upsertUpdateQuery(t.name, clauseSQL), params...)
 	if err != nil {
 		return false, writeError("update", err)
 	}
@@ -327,7 +241,7 @@ func (t *TableWithTx[T]) Upsert(ctx context.Context, clause Clause, newVal T) (i
 	}
 
 	var matches int64
-	err = t.tx.QueryRow(ctx, upsertCountQuery(t.name, clauseSQL), values...).Scan(&matches)
+	err = db.QueryRowContext(ctx, upsertCountQuery(t.name, clauseSQL), values...).Scan(&matches)
 	if err != nil {
 		return false, fmt.Errorf("failed to count matching rows: %w", err)
 	}
@@ -339,7 +253,7 @@ func (t *TableWithTx[T]) Upsert(ctx context.Context, clause Clause, newVal T) (i
 		t.beforeUpsertInsert()
 	}
 
-	_, err = t.tx.Exec(ctx, fmt.Sprintf("%s `%s` (data) VALUES (?)", "INSERT INTO", t.name), string(b))
+	_, err = db.ExecContext(ctx, fmt.Sprintf("%s `%s` (data) VALUES (?)", "INSERT INTO", t.name), string(b))
 	if err != nil {
 		return false, writeError("insert", err)
 	}
@@ -350,61 +264,25 @@ func (t *TableWithTx[T]) Upsert(ctx context.Context, clause Clause, newVal T) (i
 // Delete removes items from the table within the transaction.
 // Returns the number of rows deleted and any error.
 func (t *TableWithTx[T]) Delete(ctx context.Context, clause Clause) (int64, error) {
-	deleteStatement := fmt.Sprintf("%s `%s` WHERE %s", "DELETE FROM", t.name, clause.Clause())
-	result, err := t.tx.Exec(ctx, deleteStatement, clause.Values()...)
-	if err != nil {
-		return 0, fmt.Errorf("failed to delete data: %w", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("failed to get rows affected: %w", err)
-	}
-
-	return rowsAffected, nil
+	return t.ops().delete(ctx, clause)
 }
 
 // DeleteAllButNewest removes every row except the newest keep rows, by
 // insertion order, within the transaction. See Table.DeleteAllButNewest.
 func (t *TableWithTx[T]) DeleteAllButNewest(ctx context.Context, keep uint64) (int64, error) {
-	result, err := t.tx.Exec(ctx, deleteAllButNewestQuery(t.name), keep)
-	if err != nil {
-		return 0, fmt.Errorf("failed to delete data: %w", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("failed to get rows affected: %w", err)
-	}
-
-	return rowsAffected, nil
+	return t.ops().deleteAllButNewest(ctx, keep)
 }
 
 // QueryAfter returns up to limit rows matching clause whose rowid is greater
 // than afterRowID, in insertion order, within the transaction. See
 // Table.QueryAfter.
-//
-//nolint:nonamedreturns // err must be named so the deferred rows.Close() can reach the caller.
-func (t *TableWithTx[T]) QueryAfter(ctx context.Context, clause Clause, afterRowID int64, limit uint64) (results []T, lastRowID int64, err error) {
-	params := append([]any{afterRowID}, clause.Values()...)
-	rows, err := t.tx.Query(ctx, queryAfterQuery(t.name, clause.Clause(), limit), params...)
-	if err != nil {
-		return nil, afterRowID, fmt.Errorf("query execution failed: %w", err)
-	}
-	defer func() {
-		if closeErr := rows.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
-
-	return scanRowIDRows[T](rows, afterRowID)
+func (t *TableWithTx[T]) QueryAfter(ctx context.Context, clause Clause, afterRowID int64, limit uint64) ([]T, int64, error) {
+	return t.ops().queryAfter(ctx, clause, afterRowID, limit)
 }
 
 // Count returns the number of items in the table within the transaction.
 func (t *TableWithTx[T]) Count(ctx context.Context) (uint64, error) {
-	var c uint64
-	count := t.tx.QueryRow(ctx, fmt.Sprintf("%s COUNT(*) AS count FROM `%s`", "SELECT", t.name))
-	err := count.Scan(&c)
+	c, err := t.ops().count(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("failed to count rows: %w", err)
 	}
@@ -542,13 +420,14 @@ func (n *Table[T]) createTableWithName(ctx context.Context, tableName string) er
 	return err
 }
 
+// ops returns the table operations, run on the store's connection pool.
+func (n *Table[T]) ops() tableOps[T] {
+	return tableOps[T]{db: n.store.db, name: n.Name}
+}
+
 // Count returns the number of items in the table.
 func (n *Table[T]) Count(ctx context.Context) (uint64, error) {
-	var c uint64
-	count := n.store.db.QueryRowContext(ctx, fmt.Sprintf("%s COUNT(*) AS count FROM `%s`", "SELECT", n.Name))
-	err := count.Scan(&c)
-
-	return c, err
+	return n.ops().count(ctx)
 }
 
 // CreateIndexes creates multiple indexes on the table.
@@ -606,18 +485,7 @@ func (n *Table[T]) CreateIndex(ctx context.Context, fields ...string) (string, e
 // Delete removes items from the table that match the given clause.
 // Returns the number of rows deleted and any error.
 func (n *Table[T]) Delete(ctx context.Context, clause Clause) (int64, error) {
-	deleteStatement := fmt.Sprintf("%s `%s` WHERE %s", "DELETE FROM", n.Name, clause.Clause()) // #nosec G201 -- n.Name is derived from the Go type name via tableName[T]() or was checked against validTableName by NewNamedTable; clause.Clause() embeds only "?" placeholders bound via clause.Values(), except for a field path that passes validIndexField, which is interpolated as a validated literal matching CreateIndex's index expression text (see jsonField) rather than unsanitized caller data
-	result, err := n.store.db.ExecContext(ctx, deleteStatement, clause.Values()...)
-	if err != nil {
-		return 0, fmt.Errorf("failed to delete data: %w", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("failed to get rows affected: %w", err)
-	}
-
-	return rowsAffected, nil
+	return n.ops().delete(ctx, clause)
 }
 
 // DeleteAllButNewest removes every row except the newest keep rows, by
@@ -627,17 +495,7 @@ func (n *Table[T]) Delete(ctx context.Context, clause Clause) (int64, error) {
 // It runs as a single statement with one bound parameter, so it works on
 // tables of any size and does not rely on any JSON field being unique.
 func (n *Table[T]) DeleteAllButNewest(ctx context.Context, keep uint64) (int64, error) {
-	result, err := n.store.db.ExecContext(ctx, deleteAllButNewestQuery(n.Name), keep)
-	if err != nil {
-		return 0, fmt.Errorf("failed to delete data: %w", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("failed to get rows affected: %w", err)
-	}
-
-	return rowsAffected, nil
+	return n.ops().deleteAllButNewest(ctx, keep)
 }
 
 // QueryAfter returns up to limit rows matching clause whose rowid is greater
@@ -655,64 +513,20 @@ func (n *Table[T]) DeleteAllButNewest(ctx context.Context, keep uint64) (int64, 
 // unmigrated (see WithoutTableMigration and Migrate) lacks that guarantee:
 // after any delete of its highest-rowid row, the next insert reuses that
 // rowid, behind a saved cursor, and VACUUM may renumber its rows.
-//
-//nolint:nonamedreturns // err must be named so the deferred rows.Close() can reach the caller.
-func (n *Table[T]) QueryAfter(ctx context.Context, clause Clause, afterRowID int64, limit uint64) (results []T, lastRowID int64, err error) {
-	params := append([]any{afterRowID}, clause.Values()...)
-	rows, err := n.store.db.QueryContext(ctx, queryAfterQuery(n.Name, clause.Clause(), limit), params...)
-	if err != nil {
-		return nil, afterRowID, fmt.Errorf("query execution failed: %w", err)
-	}
-	defer func() {
-		if closeErr := rows.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
-
-	return scanRowIDRows[T](rows, afterRowID)
+func (n *Table[T]) QueryAfter(ctx context.Context, clause Clause, afterRowID int64, limit uint64) ([]T, int64, error) {
+	return n.ops().queryAfter(ctx, clause, afterRowID, limit)
 }
 
 // Insert adds a new item to the table.
 // The data is serialized to JSON and stored in the 'data' column.
 func (n *Table[T]) Insert(ctx context.Context, data T) error {
-	b, err := json.Marshal(data)
-	if err != nil {
-		return fmt.Errorf("failed to marshal data: %w", err)
-	}
-
-	insertStatement := fmt.Sprintf("%s `%s` (data) VALUES (?)", "INSERT INTO", n.Name)
-	_, err = n.store.db.ExecContext(ctx, insertStatement, string(b))
-	if err != nil {
-		return writeError("insert", err)
-	}
-
-	return nil
+	return n.ops().insert(ctx, data)
 }
 
 // QueryOne returns a single item from the table that matches the given clause.
 // Returns nil if no item matches the clause.
 func (n *Table[T]) QueryOne(ctx context.Context, clause Clause) (*T, error) {
-	var data string
-
-	queryStatement := fmt.Sprintf("%s data FROM `%s` WHERE %s LIMIT 1", "SELECT", n.Name, clause.Clause()) // #nosec G201 -- n.Name is derived from the Go type name via tableName[T]() or was checked against validTableName by NewNamedTable; clause.Clause() embeds only "?" placeholders bound via clause.Values(), except for a field path that passes validIndexField, which is interpolated as a validated literal matching CreateIndex's index expression text (see jsonField) rather than unsanitized caller data
-	values := clause.Values()
-	row := n.store.db.QueryRowContext(ctx, queryStatement, values...)
-	err := row.Scan(&data)
-	if errors.Is(err, sql.ErrNoRows) {
-		//nolint:nilnil // (nil, nil) is the documented "no match" contract for QueryOne; a sentinel error would be a breaking API change.
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("failed to scan row: %w", err)
-	}
-
-	var result T
-	err = json.Unmarshal([]byte(data), &result)
-	if err != nil {
-		return nil, fmt.Errorf("failed to unmarshal data: %w", err)
-	}
-
-	return &result, nil
+	return n.ops().queryOne(ctx, clause)
 }
 
 // All returns all items from the table.
@@ -731,76 +545,15 @@ func (n *Table[T]) QueryMany(ctx context.Context, clause Clause) ([]T, error) {
 // The offset parameter controls the number of items to skip.
 // If limit is 0, all matching items are returned.
 // Returns an empty slice if no items match the clause.
-//
-// err must be named so the deferred rows.Close() below can still reach the
-// caller after a successful, fully-drained iteration; Go requires every
-// result in one list to be named if any is, so results is named too even
-// though the defer never touches it.
-//
-//nolint:nonamedreturns
-func (n *Table[T]) QueryManyWithPagination(ctx context.Context, clause Clause, limit, offset uint64) (results []T, err error) {
-	var data string
-	results = make([]T, 0)
-
-	queryStatement := paginationQuery(n.Name, clause.Clause(), limit, offset)
-
-	rows, err := n.store.db.QueryContext(ctx, queryStatement, clause.Values()...)
-	if err != nil {
-		return nil, fmt.Errorf("query execution failed: %w", err)
-	}
-	// Named return values let this actually reach the caller: a bare
-	// unnamed-return version assigning into a local err here would have no
-	// effect, since return statements bind their values before deferred
-	// calls run.
-	defer func() {
-		if closeErr := rows.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
-	}()
-
-	for rows.Next() {
-		err = rows.Scan(&data)
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan row: %w", err)
-		}
-		var result T
-		err = json.Unmarshal([]byte(data), &result)
-		if err != nil {
-			return nil, fmt.Errorf("failed to unmarshal data: %w", err)
-		}
-		results = append(results, result)
-	}
-
-	// Check for errors from iterating over rows
-	if err = rows.Err(); err != nil {
-		return nil, fmt.Errorf("error during row iteration: %w", err)
-	}
-
-	return results, nil
+func (n *Table[T]) QueryManyWithPagination(ctx context.Context, clause Clause, limit, offset uint64) ([]T, error) {
+	return n.ops().queryManyWithPagination(ctx, clause, limit, offset)
 }
 
 // UpdateWithCount changes one or more items in the table that match the
 // given clause, like Update, and additionally returns the number of rows
 // affected.
 func (n *Table[T]) UpdateWithCount(ctx context.Context, clause Clause, newVal T) (int64, error) {
-	b, err := json.Marshal(newVal)
-	if err != nil {
-		return 0, fmt.Errorf("failed to marshal data: %w", err)
-	}
-
-	updateStatement := fmt.Sprintf("%s `%s` SET data = ? WHERE %s", "UPDATE", n.Name, clause.Clause()) // #nosec G201 -- n.Name is derived from the Go type name via tableName[T]() or was checked against validTableName by NewNamedTable; clause.Clause() embeds only "?" placeholders bound via clause.Values(), except for a field path that passes validIndexField, which is interpolated as a validated literal matching CreateIndex's index expression text (see jsonField) rather than unsanitized caller data
-	params := append([]any{string(b)}, clause.Values()...)
-	result, err := n.store.db.ExecContext(ctx, updateStatement, params...)
-	if err != nil {
-		return 0, writeError("update", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("failed to get rows affected: %w", err)
-	}
-
-	return rowsAffected, nil
+	return n.ops().updateWithCount(ctx, clause, newVal)
 }
 
 // Update changes one or more items in the table that match the given clause.

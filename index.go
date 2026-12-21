@@ -61,7 +61,7 @@ func (s indexSpec) disambiguate(name string) string {
 // whether there is one. Tables, indexes, views and triggers share one
 // namespace, and SQLite compares names without regard to case, so the lookup
 // does too. An object with no sql, such as an automatic index, reports "".
-func schemaObjectSQL(ctx context.Context, q queryer, name string) (string, bool, error) {
+func schemaObjectSQL(ctx context.Context, q dbtx, name string) (string, bool, error) {
 	var definition sql.NullString
 	err := q.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE name = ? COLLATE NOCASE", name).Scan(&definition)
 	if errors.Is(err, sql.ErrNoRows) {

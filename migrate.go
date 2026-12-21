@@ -23,16 +23,10 @@ const createTableSQL = "CREATE TABLE IF NOT EXISTS `%s` (rowid INTEGER PRIMARY K
 // before swapping it in under the original name.
 const migrationTableSuffix = "__nosqlite_migrate"
 
-// queryer is the subset of *sql.DB and *sql.Tx that tableNeedsMigration uses,
-// so it can run both before and inside the migration transaction.
-type queryer interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
 // tableNeedsMigration reports whether the named table exists with the legacy
 // schema, (data jsonb) with no AUTOINCREMENT rowid. A table that does not
 // exist yet does not need migrating.
-func tableNeedsMigration(ctx context.Context, q queryer, name string) (bool, error) {
+func tableNeedsMigration(ctx context.Context, q dbtx, name string) (bool, error) {
 	var schema string
 	err := q.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", name).Scan(&schema)
 	if errors.Is(err, sql.ErrNoRows) {
