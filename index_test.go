@@ -148,3 +148,57 @@ func TestTable_CreateIndex_NameHeldByTable(t *testing.T) {
 	assert.NotEqual(t, "idx_docs_c", name)
 	assert.Equal(t, "CREATE INDEX `"+name+"` ON `docs` (data->>'$.c')", helperIndexSQL(ctx, t, store, name))
 }
+
+// helperIndexCount returns how many explicit indexes table has.
+func helperIndexCount(ctx context.Context, t *testing.T, store *Store, table string) int {
+	t.Helper()
+
+	var count int
+	err := store.db.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL", table,
+	).Scan(&count)
+	require.NoError(t, err)
+
+	return count
+}
+
+// TestTable_CreateIndex_FindsIndexesFromReleasedVersions pins that
+// upgrading does not duplicate indexes: every released version (v0.1.0 to
+// v0.12.2) created indexes with exactly the statement below, so ensureIndex
+// must recognise them under their original names, both as written and after
+// Migrate has rebuilt the table and recreated them from their saved SQL.
+func TestTable_CreateIndex_FindsIndexesFromReleasedVersions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("as written", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		store := helperOpenStore(t)
+		defer helperCloseStore(t, store)
+		table, err := NewNamedTable[caseDoc](ctx, store, "docs")
+		require.NoError(t, err)
+		_, err = store.db.ExecContext(ctx, "CREATE INDEX IF NOT EXISTS `idx_docs_a_c` ON `docs` (data->>'$.a', data->>'$.c')")
+		require.NoError(t, err)
+
+		name, err := table.CreateIndex(ctx, "$.a", "$.c")
+		require.NoError(t, err)
+		assert.Equal(t, "idx_docs_a_c", name)
+		assert.Equal(t, 1, helperIndexCount(ctx, t, store, "docs"))
+	})
+
+	t.Run("after migration", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		store := helperOpenStore(t)
+		defer helperCloseStore(t, store)
+		helperLegacyTable(ctx, t, store)
+		table := helperTable[legacyDoc](ctx, t, store)
+
+		name, err := table.CreateIndex(ctx, "$.seq")
+		require.NoError(t, err)
+		assert.Equal(t, "idx_"+table.TableName()+"_seq", name)
+		assert.Equal(t, 1, helperIndexCount(ctx, t, store, table.TableName()))
+	})
+}
