@@ -15,6 +15,7 @@ documents while still benefiting from SQLite's performance, reliability, and ind
 - **Transactions**: Full support for ACID transactions.
 - **Pagination**: Built-in support for `Limit` and `Offset`, plus stable cursor paging in insertion order.
 - **Retention**: Delete all but the newest N rows in one statement.
+- **Upsert**: Insert or replace the row a clause matches, safely under concurrency.
 
 ## Installation
 
@@ -171,6 +172,22 @@ deleted, err := events.DeleteAllButNewest(ctx, 10_000)
 Both are also available on a `TableWithTx`. Insertion order is the table's
 `rowid INTEGER PRIMARY KEY AUTOINCREMENT` column, which SQLite never reuses or
 renumbers, so a saved cursor stays valid across deletes and `VACUUM`.
+
+## Upsert
+
+`Upsert` stores a value as the row a clause matches: it replaces that row's
+data, or inserts a new row when none matches, and reports whether it inserted.
+
+```go
+inserted, err := floors.Upsert(ctx, nosqlite.Equal("$.consumer", "billing"), floor)
+```
+
+It runs as one write transaction, so concurrent `Upsert`s of the same key
+cannot both insert. A replaced row keeps its rowid, so `QueryAfter` cursors
+stay valid (a `Delete` followed by an `Insert` would move it to the end). If
+the clause matches more than one row, nothing changes and the error wraps
+`ErrMultipleMatches`. `TableWithTx.Upsert` does the same inside a transaction
+of your own. `ExampleTable_Upsert` is a runnable version.
 
 ## Schema Migration
 

@@ -107,6 +107,36 @@ func scanRowIDRows[T any](rows *sql.Rows, afterRowID int64) ([]T, int64, error) 
 	return results, lastRowID, nil
 }
 
+// ErrMultipleMatches is returned by Upsert when its clause matches more than
+// one row, so there is no single row to replace.
+var ErrMultipleMatches = errors.New("clause matches more than one row")
+
+// upsertUpdateQuery builds the UPDATE statement Upsert runs first. It
+// replaces the data of the row clauseSQL matches, but only when exactly one
+// row matches: the subquery counts matches, stopping at two. Its parameters
+// are the new data, then clause.Values() twice.
+//
+// Running the UPDATE first, rather than a SELECT, means the transaction holds
+// SQLite's write lock before Upsert decides whether to insert, even if it was
+// begun as a deferred transaction.
+func upsertUpdateQuery(tableName, clauseSQL string) string {
+	// #nosec G201 -- tableName is derived from the Go type name via
+	// tableName[T]() or was checked against validTableName by NewNamedTable;
+	// clauseSQL comes from clause.Clause(), whose caller values are all bound
+	// "?" parameters
+	return fmt.Sprintf(
+		"UPDATE `%s` SET data = ? WHERE %s AND (SELECT COUNT(*) FROM (SELECT 1 FROM `%s` WHERE %s LIMIT 2)) = 1",
+		tableName, clauseSQL, tableName, clauseSQL,
+	)
+}
+
+// upsertCountQuery builds the statement that counts the rows clauseSQL
+// matches, stopping at two, which is all Upsert needs to tell none from many.
+func upsertCountQuery(tableName, clauseSQL string) string {
+	// #nosec G201 -- see upsertUpdateQuery
+	return fmt.Sprintf("SELECT COUNT(*) FROM (SELECT 1 FROM `%s` WHERE %s LIMIT 2)", tableName, clauseSQL)
+}
+
 // TableWithTx represents a table within the scope of a transaction.
 type TableWithTx[T any] struct {
 	tx   *Transaction
@@ -255,6 +285,57 @@ func (t *TableWithTx[T]) Update(ctx context.Context, clause Clause, newVal T) er
 	_, err := t.UpdateWithCount(ctx, clause, newVal)
 
 	return err
+}
+
+// Upsert replaces the data of the row clause matches with newVal, or inserts
+// newVal as a new row when none matches, within the transaction. It reports
+// whether it inserted. See Table.Upsert.
+//
+// When clause matches more than one row, Upsert changes nothing and returns
+// an error wrapping ErrMultipleMatches; the transaction is left usable.
+//
+//nolint:nonamedreturns // inserted is named to document what the bool means.
+func (t *TableWithTx[T]) Upsert(ctx context.Context, clause Clause, newVal T) (inserted bool, err error) {
+	b, err := json.Marshal(newVal)
+	if err != nil {
+		return false, fmt.Errorf("failed to marshal data: %w", err)
+	}
+
+	clauseSQL := clause.Clause()
+	values := clause.Values()
+
+	params := make([]any, 0, 1+2*len(values))
+	params = append(params, string(b))
+	params = append(params, values...)
+	params = append(params, values...)
+	result, err := t.tx.Exec(ctx, upsertUpdateQuery(t.name, clauseSQL), params...)
+	if err != nil {
+		return false, fmt.Errorf("failed to update data: %w", err)
+	}
+
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("failed to get rows affected: %w", err)
+	}
+	if updated > 0 {
+		return false, nil
+	}
+
+	var matches int64
+	err = t.tx.QueryRow(ctx, upsertCountQuery(t.name, clauseSQL), values...).Scan(&matches)
+	if err != nil {
+		return false, fmt.Errorf("failed to count matching rows: %w", err)
+	}
+	if matches > 1 {
+		return false, fmt.Errorf("upsert into %s: %w", t.name, ErrMultipleMatches)
+	}
+
+	_, err = t.tx.Exec(ctx, fmt.Sprintf("%s `%s` (data) VALUES (?)", "INSERT INTO", t.name), string(b))
+	if err != nil {
+		return false, fmt.Errorf("failed to insert data: %w", err)
+	}
+
+	return true, nil
 }
 
 // Delete removes items from the table within the transaction.
@@ -718,4 +799,39 @@ func (n *Table[T]) Update(ctx context.Context, clause Clause, newVal T) error {
 	_, err := n.UpdateWithCount(ctx, clause, newVal)
 
 	return err
+}
+
+// Upsert replaces the data of the row clause matches with newVal, or inserts
+// newVal as a new row when none matches. It reports whether it inserted.
+//
+// It runs as one write transaction, so concurrent Upserts of the same key
+// cannot both insert: whichever runs second sees the first one's row and
+// replaces it. A replaced row keeps its rowid, unlike a Delete followed by an
+// Insert, so QueryAfter cursors stay valid.
+//
+// It is an error for clause to match more than one row: Upsert then changes
+// nothing and returns an error wrapping ErrMultipleMatches. Use
+// TableWithTx.Upsert to upsert inside a transaction of your own.
+//
+//nolint:nonamedreturns // inserted is named to document what the bool means.
+func (n *Table[T]) Upsert(ctx context.Context, clause Clause, newVal T) (inserted bool, err error) {
+	tx, err := n.store.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	inserted, err = n.WithTransaction(tx).Upsert(ctx, clause, newVal)
+	if err != nil {
+		if rbErr := tx.Rollback(); rbErr != nil {
+			return false, errors.Join(err, rbErr)
+		}
+
+		return false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+
+	return inserted, nil
 }

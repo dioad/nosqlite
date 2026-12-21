@@ -332,3 +332,73 @@ func runNamedTableExample() (err error) {
 
 	return nil
 }
+
+// exampleFloor is the document type used by ExampleTable_Upsert: one resume
+// position per consumer.
+type exampleFloor struct {
+	Consumer string `json:"consumer"`
+	Position int    `json:"position"`
+}
+
+// ExampleTable_Upsert saves a value as the row for one key, inserting it the
+// first time and replacing it afterwards.
+func ExampleTable_Upsert() {
+	if err := runUpsertExample(); err != nil {
+		log.Fatal(err)
+	}
+	// Output:
+	// inserted: true
+	// inserted: false
+	// rows: 1, position: 42
+}
+
+// runUpsertExample holds ExampleTable_Upsert's logic so its defers run on
+// every path; see runExample.
+func runUpsertExample() (err error) {
+	dir, mkdirErr := os.MkdirTemp("", "nosqlite-upsert-example")
+	if mkdirErr != nil {
+		return mkdirErr
+	}
+	defer func() {
+		if rerr := os.RemoveAll(dir); rerr != nil && err == nil {
+			err = rerr
+		}
+	}()
+
+	ctx := context.Background()
+	store, err := nosqlite.NewStore(ctx, filepath.Join(dir, "floors.db"))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+
+	floors, err := nosqlite.NewTable[exampleFloor](ctx, store)
+	if err != nil {
+		return err
+	}
+
+	key := nosqlite.Equal("$.consumer", "billing")
+	for _, position := range []int{7, 42} {
+		inserted, err := floors.Upsert(ctx, key, exampleFloor{Consumer: "billing", Position: position})
+		if err != nil {
+			return err
+		}
+		fmt.Println("inserted:", inserted)
+	}
+
+	n, err := floors.Count(ctx)
+	if err != nil {
+		return err
+	}
+	floor, err := floors.QueryOne(ctx, key)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("rows: %d, position: %d\n", n, floor.Position)
+
+	return nil
+}

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	_ "github.com/glebarez/go-sqlite/compat"
@@ -1073,4 +1075,141 @@ func TestNewNamedTable(t *testing.T) {
 			require.ErrorIs(t, err, ErrInvalidTableName)
 		})
 	}
+}
+
+// helperRowIDOf returns the rowid of the only row clause matches.
+func helperRowIDOf(ctx context.Context, t *testing.T, table *Table[Foo], clause Clause) int64 {
+	t.Helper()
+
+	rows, rowID, err := table.QueryAfter(ctx, clause, 0, 0)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+
+	return rowID
+}
+
+func TestTable_Upsert(t *testing.T) {
+	t.Parallel()
+
+	t.Run("inserts when no row matches", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		store := helperOpenStore(t)
+		defer helperCloseStore(t, store)
+		table := helperTable[Foo](ctx, t, store)
+
+		inserted, err := table.Upsert(ctx, Equal("$.id", 1), Foo{ID: 1, Name: "first"})
+		require.NoError(t, err)
+		assert.True(t, inserted)
+
+		all, err := table.All(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, []Foo{{ID: 1, Name: "first"}}, all)
+	})
+
+	t.Run("replaces the matching row and keeps its rowid", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		store := helperOpenStore(t)
+		defer helperCloseStore(t, store)
+		table := helperTable[Foo](ctx, t, store)
+		helperInsertFoos(ctx, t, table.Insert, 1, 2)
+		rowIDBefore := helperRowIDOf(ctx, t, table, Equal("$.id", 1))
+
+		inserted, err := table.Upsert(ctx, Equal("$.id", 1), Foo{ID: 1, Name: "replaced"})
+		require.NoError(t, err)
+		assert.False(t, inserted)
+
+		all, err := table.All(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, []Foo{{ID: 1, Name: "replaced"}, {ID: 2, Name: "foo-2"}}, all)
+		assert.Equal(t, rowIDBefore, helperRowIDOf(ctx, t, table, Equal("$.id", 1)))
+	})
+
+	t.Run("rejects a clause matching more than one row", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		store := helperOpenStore(t)
+		defer helperCloseStore(t, store)
+		table := helperTable[Foo](ctx, t, store)
+		require.NoError(t, table.Insert(ctx, Foo{ID: 1, Name: "dup"}))
+		require.NoError(t, table.Insert(ctx, Foo{ID: 2, Name: "dup"}))
+
+		inserted, err := table.Upsert(ctx, Equal("$.name", "dup"), Foo{ID: 3, Name: "dup"})
+		require.ErrorIs(t, err, ErrMultipleMatches)
+		assert.False(t, inserted)
+
+		all, err := table.All(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, []Foo{{ID: 1, Name: "dup"}, {ID: 2, Name: "dup"}}, all, "no row should change")
+	})
+
+	t.Run("concurrent upserts of one key leave exactly one row", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := context.Background()
+		store := helperOpenStore(t)
+		defer helperCloseStore(t, store)
+		table := helperTable[Foo](ctx, t, store)
+
+		const writers = 20
+		var wg sync.WaitGroup
+		var inserts atomic.Int64
+		errs := make(chan error, writers)
+		for i := range writers {
+			wg.Go(func() {
+				inserted, err := table.Upsert(ctx, Equal("$.id", 7), Foo{ID: 7, Name: fmt.Sprintf("writer-%d", i)})
+				if inserted {
+					inserts.Add(1)
+				}
+				errs <- err
+			})
+		}
+		wg.Wait()
+		close(errs)
+
+		for err := range errs {
+			require.NoError(t, err)
+		}
+		assert.EqualValues(t, 1, inserts.Load(), "exactly one Upsert should report an insert")
+
+		rows, err := table.QueryMany(ctx, Equal("$.id", 7))
+		require.NoError(t, err)
+		assert.Len(t, rows, 1)
+	})
+}
+
+func TestTableWithTx_Upsert(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+	require.NoError(t, table.Insert(ctx, Foo{ID: 1, Name: "dup"}))
+	require.NoError(t, table.Insert(ctx, Foo{ID: 2, Name: "dup"}))
+
+	tx, err := store.Begin(ctx)
+	require.NoError(t, err)
+	tableTx := table.WithTransaction(tx)
+
+	inserted, err := tableTx.Upsert(ctx, Equal("$.id", 3), Foo{ID: 3, Name: "new"})
+	require.NoError(t, err)
+	assert.True(t, inserted)
+
+	inserted, err = tableTx.Upsert(ctx, Equal("$.id", 3), Foo{ID: 3, Name: "newer"})
+	require.NoError(t, err)
+	assert.False(t, inserted, "the row inserted earlier in the transaction should be replaced")
+
+	_, err = tableTx.Upsert(ctx, Equal("$.name", "dup"), Foo{Name: "dup"})
+	require.ErrorIs(t, err, ErrMultipleMatches)
+
+	require.NoError(t, tx.Commit(), "a multi-match error should leave the transaction usable")
+
+	all, err := table.All(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []Foo{{ID: 1, Name: "dup"}, {ID: 2, Name: "dup"}, {ID: 3, Name: "newer"}}, all)
 }
