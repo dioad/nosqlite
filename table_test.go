@@ -1462,3 +1462,33 @@ func TestTable_CreateIndex_RequiresAField(t *testing.T) {
 	require.ErrorContains(t, err, "at least one field is required")
 	assert.Empty(t, name)
 }
+
+// TestTable_QueryOne_ReturnsOldestMatch is a regression test: QueryOne had
+// no ORDER BY, so with several matches the row returned depended on the
+// query plan. Here an index on $.id orders the matches differently from
+// insertion order.
+func TestTable_QueryOne_ReturnsOldestMatch(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+
+	_, err := table.CreateIndex(ctx, "$.id")
+	require.NoError(t, err)
+	helperInsertFoos(ctx, t, table.Insert, 3, 1, 2)
+
+	got, err := table.QueryOne(ctx, GreaterThan("$.id", 0))
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, 3, got.ID, "the first row inserted")
+
+	tx, err := store.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	got, err = table.WithTransaction(tx).QueryOne(ctx, GreaterThan("$.id", 0))
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, 3, got.ID, "the first row inserted, within a transaction")
+}

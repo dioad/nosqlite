@@ -41,7 +41,7 @@ func (o tableOps[T]) insert(ctx context.Context, data T) error {
 func (o tableOps[T]) queryOne(ctx context.Context, clause Clause) (*T, error) {
 	var data string
 
-	queryStatement := fmt.Sprintf("SELECT data FROM %s WHERE %s LIMIT 1", quoteIdent(o.name), clause.Clause()) // #nosec G201 -- see quoteIdent
+	queryStatement := fmt.Sprintf("SELECT data FROM %s WHERE %s ORDER BY rowid LIMIT 1", quoteIdent(o.name), clause.Clause()) // #nosec G201 -- see quoteIdent
 	err := o.db.QueryRowContext(ctx, queryStatement, clause.Values()...).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		//nolint:nilnil // (nil, nil) is the documented "no match" contract for QueryOne; a sentinel error would be a breaking API change.

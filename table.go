@@ -192,7 +192,8 @@ func (t *TableWithTx[T]) Insert(ctx context.Context, data T) error {
 	return t.ops().insert(ctx, data)
 }
 
-// QueryOne returns a single item from the table within the transaction.
+// QueryOne returns the oldest item, by insertion order, from the table that
+// matches the given clause, within the transaction. See Table.QueryOne.
 func (t *TableWithTx[T]) QueryOne(ctx context.Context, clause Clause) (*T, error) {
 	return t.ops().queryOne(ctx, clause)
 }
@@ -589,8 +590,9 @@ func (n *Table[T]) Insert(ctx context.Context, data T) error {
 	return n.ops().insert(ctx, data)
 }
 
-// QueryOne returns a single item from the table that matches the given clause.
-// Returns nil if no item matches the clause.
+// QueryOne returns the item from the table that matches the given clause,
+// or nil if none does. When several match it returns the oldest, by
+// insertion order.
 func (n *Table[T]) QueryOne(ctx context.Context, clause Clause) (*T, error) {
 	return n.ops().queryOne(ctx, clause)
 }
