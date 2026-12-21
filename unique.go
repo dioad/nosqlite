@@ -125,7 +125,9 @@ func (n *Table[T]) uniqueIndexName(fields ...string) string {
 // CreateUniqueIndex creates a unique index on the given fields of the
 // document, so the database rejects any write that would give two rows the
 // same key, and returns the index's name. Several fields form one composite
-// key. It does nothing if the index already exists.
+// key. It does nothing if the index already exists. The name is normally
+// uidx_<table>_<fields>, with a hash suffix when that name is held by a
+// different index, as for CreateIndex.
 //
 // Rows where any key field is missing or null are not constrained: any
 // number of them may exist.
@@ -147,12 +149,10 @@ func (n *Table[T]) CreateUniqueIndex(ctx context.Context, fields ...string) (str
 	indexName := n.uniqueIndexName(fields...)
 	expressions := fieldExpressions(fields)
 
-	// #nosec G201 -- see duplicateKeyCountQuery; indexName is built from the
-	// same validated table name and fields
-	statement := fmt.Sprintf("CREATE UNIQUE INDEX IF NOT EXISTS `%s` ON `%s` (%s)", indexName, n.Name, strings.Join(expressions, ", "))
-	_, err := n.store.db.ExecContext(ctx, statement)
+	spec := indexSpec{unique: true, table: n.Name, expressions: expressions}
+	created, err := ensureIndex(ctx, n.store.db, indexName, spec)
 	if err == nil {
-		return indexName, nil
+		return created, nil
 	}
 	if !isUniqueViolation(err) {
 		return "", fmt.Errorf("failed to create unique index %s: %w", indexName, err)

@@ -586,20 +586,21 @@ func validateIndexFields(fields []string) error {
 	return nil
 }
 
-// CreateIndex creates an index on the specified fields of the document.
+// CreateIndex creates an index on the specified fields of the document, and
+// returns the index's name. It does nothing if the index already exists.
+//
+// The name is normally idx_<table>_<fields>. If that name is already held by
+// a different index (distinct field lists can map to the same name), a short
+// hash of the index definition is appended; if no name can be used, it
+// returns an error wrapping ErrIndexConflict.
 func (n *Table[T]) CreateIndex(ctx context.Context, fields ...string) (string, error) {
 	if err := validateIndexFields(fields); err != nil {
 		return "", err
 	}
 
-	indexName := n.indexName(fields...)
+	spec := indexSpec{table: n.Name, expressions: fieldExpressions(fields)}
 
-	indexes := strings.Join(fieldExpressions(fields), ", ")
-
-	createIndexStatement := fmt.Sprintf("CREATE INDEX IF NOT EXISTS `%s` ON `%s` (%s)", indexName, n.Name, indexes)
-	_, err := n.store.db.ExecContext(ctx, createIndexStatement)
-
-	return indexName, err
+	return ensureIndex(ctx, n.store.db, n.indexName(fields...), spec)
 }
 
 // Delete removes items from the table that match the given clause.
