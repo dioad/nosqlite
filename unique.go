@@ -66,10 +66,10 @@ func fieldExpressions(fields []string) []string {
 }
 
 // validateKeyFields checks fields as validateIndexFields does, and also
-// requires at least one.
+// requires at least one, as every index and key needs.
 func validateKeyFields(fields []string) error {
 	if len(fields) == 0 {
-		return errors.New("at least one key field is required")
+		return errors.New("at least one field is required")
 	}
 
 	return validateIndexFields(fields)

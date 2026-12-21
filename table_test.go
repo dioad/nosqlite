@@ -1424,3 +1424,41 @@ func TestTableWithTx_Upsert_ValueMustMatchClauseLeavesTxUsable(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []Foo{{ID: 1}}, all)
 }
+
+// TestTable_QueryManyContainsWithNoValues is a regression test: ContainsAll
+// and ContainsAny with no values rendered "()", a SQL syntax error.
+func TestTable_QueryManyContainsWithNoValues(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+	require.NoError(t, table.Insert(ctx, Foo{ID: 1, List: []string{"a"}}))
+	require.NoError(t, table.Insert(ctx, Foo{ID: 2}))
+
+	all, err := table.QueryMany(ctx, ContainsAll[string]("$.list"))
+	require.NoError(t, err)
+	assert.Len(t, all, 2, "an array contains every one of no values")
+
+	none, err := table.QueryMany(ctx, ContainsAny[string]("$.list"))
+	require.NoError(t, err)
+	assert.Empty(t, none, "an array contains none of no values")
+
+	either, err := table.QueryMany(ctx, Or(ContainsAny[string]("$.list"), Equal("$.id", 2)))
+	require.NoError(t, err)
+	assert.Equal(t, []Foo{{ID: 2}}, either)
+}
+
+func TestTable_CreateIndex_RequiresAField(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	store := helperOpenStore(t)
+	defer helperCloseStore(t, store)
+	table := helperTable[Foo](ctx, t, store)
+
+	name, err := table.CreateIndex(ctx)
+	require.ErrorContains(t, err, "at least one field is required")
+	assert.Empty(t, name)
+}

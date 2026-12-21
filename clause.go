@@ -362,8 +362,15 @@ func (c *containsCondition) singleClause() string {
 }
 
 func (c *containsCondition) Clause() string {
-	if len(c.values) == 1 {
+	switch {
+	case len(c.values) == 1:
 		return c.singleClause()
+	case len(c.values) == 0 && c.combinator == andCombinator:
+		// An array contains every one of no values.
+		return "(1 = 1)"
+	case len(c.values) == 0:
+		// An array contains none of no values.
+		return "(1 = 0)"
 	}
 	clauses := make([]string, len(c.values))
 	for i := range c.values {
@@ -420,11 +427,13 @@ func newContainsCondition[T string | number | bool](field string, combinator com
 }
 
 // ContainsAll returns a Clause that checks if a JSON array field contains all the given values.
+// With no values it matches every document, as And() does.
 func ContainsAll[T string | number | bool](field string, values ...T) Clause {
 	return andCondition(field, values)
 }
 
 // ContainsAny returns a Clause that checks if a JSON array field contains any of the given values.
+// With no values it matches no document.
 func ContainsAny[T string | number | bool](field string, values ...T) Clause {
 	return orCondition(field, values)
 }

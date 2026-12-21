@@ -533,7 +533,7 @@ func validateIndexFields(fields []string) error {
 // hash of the index definition is appended; if no name can be used, it
 // returns an error wrapping ErrIndexConflict.
 func (n *Table[T]) CreateIndex(ctx context.Context, fields ...string) (string, error) {
-	if err := validateIndexFields(fields); err != nil {
+	if err := validateKeyFields(fields); err != nil {
 		return "", err
 	}
 
