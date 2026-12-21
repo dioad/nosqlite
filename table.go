@@ -167,18 +167,13 @@ func upsertCountQuery(tableName, clauseSQL string) string {
 type TableWithTx[T any] struct {
 	tx   *Transaction
 	name string
-
-	// beforeUpsertInsert is Table.beforeUpsertInsert, carried over by
-	// WithTransaction.
-	beforeUpsertInsert func()
 }
 
 // WithTransaction returns a TableWithTx that operates within the given transaction.
 func (n *Table[T]) WithTransaction(tx *Transaction) *TableWithTx[T] {
 	return &TableWithTx[T]{
-		tx:                 tx,
-		name:               n.name,
-		beforeUpsertInsert: n.beforeUpsertInsert,
+		tx:   tx,
+		name: n.name,
 	}
 }
 
@@ -277,10 +272,6 @@ func (t *TableWithTx[T]) Upsert(ctx context.Context, clause Clause, newVal T) (i
 		return false, fmt.Errorf("upsert into %s: %w", t.name, ErrMultipleMatches)
 	}
 
-	if t.beforeUpsertInsert != nil {
-		t.beforeUpsertInsert()
-	}
-
 	_, err = db.ExecContext(ctx, "INSERT INTO "+quoteIdent(t.name)+" (data) VALUES (?)", data)
 	if err != nil {
 		return false, writeError("insert", err)
@@ -328,12 +319,6 @@ type Table[T any] struct {
 	// name is the table's name in SQLite, fixed at creation, which every
 	// operation uses.
 	name string
-
-	// beforeUpsertInsert, when set, is called by Upsert after it has decided
-	// to insert and before it does. It is a test hook, always nil outside
-	// tests, that lets a test hold one Upsert inside that window while
-	// another runs.
-	beforeUpsertInsert func()
 }
 
 // tableName derives the table name NewTable uses from T's type: its package

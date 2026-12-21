@@ -1216,11 +1216,13 @@ func TestTableWithTx_Upsert(t *testing.T) {
 }
 
 // TestTable_Upsert_HoldsWriteLockUntilInsert pins the guarantee the
-// concurrent test above can only sample: a second Upsert of the same key
-// cannot run between the first one deciding to insert and inserting. It
-// holds the first Upsert in that window and starts a second. If Upsert did
-// not hold the write lock across the window, the second would also find no
-// row and insert, leaving two.
+// concurrent test above can only sample: an Upsert cannot decide to insert
+// on a view of the table that another writer is about to change. The first
+// Upsert runs in an open transaction, which holds the write lock, and has
+// inserted the key but not committed. A concurrent Table.Upsert of the same
+// key must wait for that commit and then replace the row. If it checked for
+// the row outside its write transaction, WAL would let it read past the
+// uncommitted insert, find nothing, and insert a duplicate.
 func TestTable_Upsert_HoldsWriteLockUntilInsert(t *testing.T) {
 	t.Parallel()
 
@@ -1229,46 +1231,28 @@ func TestTable_Upsert_HoldsWriteLockUntilInsert(t *testing.T) {
 	defer helperCloseStore(t, store)
 	table := helperTable[Foo](ctx, t, store)
 
-	inWindow := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	table.beforeUpsertInsert = func() {
-		// Only the first Upsert to reach the window is held.
-		once.Do(func() {
-			close(inWindow)
-			<-release
-		})
-	}
+	tx, err := store.Begin(ctx)
+	require.NoError(t, err)
+	inserted, err := table.WithTransaction(tx).Upsert(ctx, Equal("$.id", 1), Foo{ID: 1, Name: "first"})
+	require.NoError(t, err)
+	require.True(t, inserted)
 
 	type outcome struct {
 		inserted bool
 		err      error
 	}
-	first := make(chan outcome, 1)
-	go func() {
-		inserted, err := table.Upsert(ctx, Equal("$.id", 1), Foo{ID: 1, Name: "first"})
-		first <- outcome{inserted, err}
-	}()
-	<-inWindow
-
 	second := make(chan outcome, 1)
 	go func() {
 		inserted, err := table.Upsert(ctx, Equal("$.id", 1), Foo{ID: 1, Name: "second"})
 		second <- outcome{inserted, err}
 	}()
 
-	// The second Upsert should wait on the write lock. Give it time to finish
-	// if it wrongly does not, so that the failure shows as two rows below.
 	select {
 	case got := <-second:
-		second <- got
+		t.Fatalf("the second Upsert finished while the first held the write lock: %+v", got)
 	case <-time.After(200 * time.Millisecond):
 	}
-	close(release)
-
-	firstGot := <-first
-	require.NoError(t, firstGot.err)
-	assert.True(t, firstGot.inserted, "the first Upsert should insert")
+	require.NoError(t, tx.Commit())
 
 	secondGot := <-second
 	require.NoError(t, secondGot.err)
