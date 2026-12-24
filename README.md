@@ -17,6 +17,7 @@ documents while still benefiting from SQLite's performance, reliability, and ind
 - **Retention**: Delete all but the newest N rows in one statement.
 - **Upsert**: Insert or replace the row a clause matches, safely under concurrency.
 - **Unique keys**: Unique indexes on JSON fields, with single-statement upserts by key.
+- **Ordered queries**: The first or every matching document in a field's order, including by time, using an index.
 
 ## Installation
 
@@ -176,6 +177,38 @@ the new one gets a short hash suffix instead. Calling either again finds the
 existing index. If no name can be used, the error wraps `ErrIndexConflict`.
 Query clauses use an index when they name a field exactly as it was indexed,
 for example `$.name` for an index created on `$.name`.
+
+## Ordered Queries
+
+`QueryFirst` returns the first document matching a clause in the order of a
+JSON field, or `nil` when none matches. `QueryManyOrdered` returns every
+matching document in that order, with `limit` and `offset` as in
+`QueryManyWithPagination`. Both are also available on a `TableWithTx`.
+
+```go
+newest, err := events.QueryFirst(ctx,
+    nosqlite.In("$.event_type", "usage", "refund"),
+    nosqlite.Order{Field: "$.occurred_at", Desc: true, Time: true},
+)
+```
+
+`Order.Field` is validated like an index field, and no caller value is put
+into the SQL text. Without `Time`, values are compared as SQLite compares
+them, so text sorts as text. An RFC 3339 timestamp sorts correctly as text
+only when every value has the same offset and precision. With `Time` set, the
+field is read as a time with `unixepoch(field, 'subsec')`, to the millisecond,
+so `2026-01-01T10:00:00+02:00` sorts before `2026-01-01T09:00:00Z`.
+
+Documents whose order value is null are skipped: those without the field,
+those where it is JSON `null`, and with `Time` set, those where it is not a
+time. Documents with equal values come in insertion order, oldest first when
+ascending and newest first when descending.
+
+An ordered query reads an index on its field instead of sorting:
+`CreateIndex(ctx, "$.rank")` serves `Order{Field: "$.rank"}`, and
+`CreateTimeIndex(ctx, "$.occurred_at")`, named `tidx_<table>_<fields>`, serves
+`Order{Field: "$.occurred_at", Time: true}`. A plain index on a time field
+cannot serve a `Time` order. `ExampleTable_QueryFirst` is a runnable version.
 
 ## Cursor Paging and Retention
 

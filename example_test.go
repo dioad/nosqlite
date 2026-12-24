@@ -468,3 +468,75 @@ func runUpsertByKeyExample() (err error) {
 
 	return nil
 }
+
+// exampleOccurrence is the document type used by ExampleTable_QueryFirst.
+type exampleOccurrence struct {
+	Type       string `json:"event_type"`
+	OccurredAt string `json:"occurred_at"`
+}
+
+// ExampleTable_QueryFirst finds the newest event of some types by a time
+// field, using an index on that time, as described in the README's Ordered
+// Queries section. The timestamps have different offsets, so their text
+// order is not their time order.
+func ExampleTable_QueryFirst() {
+	if err := runQueryFirstExample(); err != nil {
+		log.Fatal(err)
+	}
+	// Output:
+	// newest: usage at 2026-01-01T10:30:00+02:00
+}
+
+// runQueryFirstExample holds ExampleTable_QueryFirst's logic so its defers
+// run on every path; see runExample.
+func runQueryFirstExample() (err error) {
+	dir, mkdirErr := os.MkdirTemp("", "nosqlite-query-first-example")
+	if mkdirErr != nil {
+		return mkdirErr
+	}
+	defer func() {
+		if rerr := os.RemoveAll(dir); rerr != nil && err == nil {
+			err = rerr
+		}
+	}()
+
+	ctx := context.Background()
+	store, err := nosqlite.NewStore(ctx, filepath.Join(dir, "events.db"))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}()
+
+	events, err := nosqlite.NewNamedTable[exampleOccurrence](ctx, store, "events")
+	if err != nil {
+		return err
+	}
+	if _, err := events.CreateTimeIndex(ctx, "$.occurred_at"); err != nil {
+		return err
+	}
+
+	for _, e := range []exampleOccurrence{
+		{Type: "usage", OccurredAt: "2026-01-01T08:00:00Z"},
+		{Type: "usage", OccurredAt: "2026-01-01T10:30:00+02:00"}, // 08:30 UTC
+		{Type: "billing", OccurredAt: "2026-01-01T09:00:00Z"},
+	} {
+		if err := events.Insert(ctx, e); err != nil {
+			return err
+		}
+	}
+
+	newest, err := events.QueryFirst(ctx,
+		nosqlite.In("$.event_type", "usage", "refund"),
+		nosqlite.Order{Field: "$.occurred_at", Desc: true, Time: true},
+	)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("newest: %s at %s\n", newest.Type, newest.OccurredAt)
+
+	return nil
+}

@@ -60,17 +60,24 @@ func (o tableOps[T]) queryOne(ctx context.Context, clause Clause) (*T, error) {
 	return &result, nil
 }
 
-// queryManyWithPagination's err must be named so the deferred rows.Close()
-// can still reach the caller after a successful, fully-drained iteration;
-// return statements bind their values before deferred calls run. Go
-// requires every result in one list to be named if any is.
+func (o tableOps[T]) queryManyWithPagination(ctx context.Context, clause Clause, limit, offset uint64) ([]T, error) {
+	return o.queryData(ctx, paginationQuery(o.name, clause.Clause(), limit, offset), clause.Values()...)
+}
+
+// queryData runs query, which must select only the data column, and decodes
+// every row into a value of T. It returns an empty slice when no row matches.
+//
+// err must be named so the deferred rows.Close() can still reach the caller
+// after a successful, fully-drained iteration; return statements bind their
+// values before deferred calls run. Go requires every result in one list to
+// be named if any is.
 //
 //nolint:nonamedreturns
-func (o tableOps[T]) queryManyWithPagination(ctx context.Context, clause Clause, limit, offset uint64) (results []T, err error) {
+func (o tableOps[T]) queryData(ctx context.Context, query string, args ...any) (results []T, err error) {
 	var data string
 	results = make([]T, 0)
 
-	rows, err := o.db.QueryContext(ctx, paginationQuery(o.name, clause.Clause(), limit, offset), clause.Values()...)
+	rows, err := o.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("query execution failed: %w", err)
 	}
