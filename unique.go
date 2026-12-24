@@ -52,8 +52,9 @@ func writeError(op string, err error) error {
 }
 
 // fieldExpressions renders each field as the JSON extraction expression
-// data->>'field'. CreateIndex, CreateUniqueIndex, UpsertByKey and query
-// clauses (see jsonField) must all use this exact text: SQLite matches an
+// data->>'field'. CreateIndex, CreateUniqueIndex, UpsertByKey, query
+// clauses (see jsonField), and Order with CreateTimeIndex (see
+// timeFieldExpressions) must all use this exact text: SQLite matches an
 // expression index, and an ON CONFLICT target, by the text of the
 // expression. Callers must validate fields with validateIndexFields first.
 func fieldExpressions(fields []string) []string {

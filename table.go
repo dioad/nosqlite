@@ -356,6 +356,8 @@ func tableName[T any]() string {
 //     outside this package is trusted: its SQL is used as is (see Clause);
 //   - index expressions from fieldExpressions, whose fields have passed
 //     validateIndexFields;
+//   - order expressions from Order.expression, and time index expressions
+//     from timeFieldExpressions, whose fields have passed validateKeyFields;
 //   - integers formatted with %d.
 func quoteIdent(name string) string {
 	return "`" + strings.ReplaceAll(name, "`", "``") + "`"

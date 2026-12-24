@@ -17,6 +17,8 @@ documents while still benefiting from SQLite's performance, reliability, and ind
 - **Retention**: Delete all but the newest N rows in one statement.
 - **Upsert**: Insert or replace the row a clause matches, safely under concurrency.
 - **Unique keys**: Unique indexes on JSON fields, with single-statement upserts by key.
+- **Ordered queries**: The first or every matching document in a field's order, including by time, using an index.
+- **Data migrations**: Run your own migrations of stored documents once each, recorded and safe across processes.
 
 ## Installation
 
@@ -177,6 +179,38 @@ existing index. If no name can be used, the error wraps `ErrIndexConflict`.
 Query clauses use an index when they name a field exactly as it was indexed,
 for example `$.name` for an index created on `$.name`.
 
+## Ordered Queries
+
+`QueryFirst` returns the first document matching a clause in the order of a
+JSON field, or `nil` when none matches. `QueryManyOrdered` returns every
+matching document in that order, with `limit` and `offset` as in
+`QueryManyWithPagination`. Both are also available on a `TableWithTx`.
+
+```go
+newest, err := events.QueryFirst(ctx,
+    nosqlite.In("$.event_type", "usage", "refund"),
+    nosqlite.Order{Field: "$.occurred_at", Desc: true, Time: true},
+)
+```
+
+`Order.Field` is validated like an index field, and no caller value is put
+into the SQL text. Without `Time`, values are compared as SQLite compares
+them, so text sorts as text. An RFC 3339 timestamp sorts correctly as text
+only when every value has the same offset and precision. With `Time` set, the
+field is read as a time with `unixepoch(field, 'subsec')`, to the millisecond,
+so `2026-01-01T10:00:00+02:00` sorts before `2026-01-01T09:00:00Z`.
+
+Documents whose order value is null are skipped: those without the field,
+those where it is JSON `null`, and with `Time` set, those where it is not a
+time. Documents with equal values come in insertion order, oldest first when
+ascending and newest first when descending.
+
+An ordered query reads an index on its field instead of sorting:
+`CreateIndex(ctx, "$.rank")` serves `Order{Field: "$.rank"}`, and
+`CreateTimeIndex(ctx, "$.occurred_at")`, named `tidx_<table>_<fields>`, serves
+`Order{Field: "$.occurred_at", Time: true}`. A plain index on a time field
+cannot serve a `Time` order. `ExampleTable_QueryFirst` is a runnable version.
+
 ## Cursor Paging and Retention
 
 Offset paging can skip or repeat rows when the table is appended to or trimmed
@@ -293,6 +327,58 @@ migrated, err := events.Migrate(ctx)
 ```
 
 An unmigrated table keeps working, without the rowid guarantees above.
+
+## Data Migrations
+
+`Store.RunMigrations` applies your own data migrations, such as renaming a
+field or normalising a value, once each. It records every applied migration
+in a `nosqlite_migrations` table (a reserved name), keyed by a namespace you
+choose and the migration's ID, and never runs a recorded migration again.
+Migrations therefore need not be idempotent, and need not scan their table
+on every start.
+
+```go
+table := nosqlite.QuoteIdent(events.TableName())
+results, err := store.RunMigrations(ctx, "accounting", []nosqlite.Migration{
+    {ID: "001-rename-service-type", Apply: nosqlite.SQL(
+        "UPDATE " + table + " SET data = json_remove(json_set(data, '$.kind', data->>'$.service_type'), '$.service_type')" +
+            " WHERE json_type(data, '$.service_type') IS NOT NULL",
+    )},
+    {ID: "002-normalise-hostnames", Apply: func(ctx context.Context, tx *nosqlite.Transaction) error {
+        rows := endpoints.WithTransaction(tx) // typed access, inside the migration's transaction
+        // ... read rows and Update them ...
+        return nil
+    }},
+})
+for _, r := range results {
+    log.Printf("applied migration %s in %s", r.ID, r.Duration)
+}
+```
+
+- **Once, atomically.** Each migration runs in its own transaction together
+  with its record, so a crash leaves it either applied and recorded, or
+  neither.
+- **In order, stopping at a failure.** A failing migration is rolled back and
+  not recorded, later ones do not run, and the error names it. The results of
+  those applied before it are returned with the error.
+- **Across processes.** Processes starting together against one file apply
+  each migration once.
+- **Cheap when nothing is pending.** RunMigrations then only reads the record
+  and takes no write lock, so a read-only database works too. A pending
+  migration on a read-only database returns an error wrapping `ErrReadOnly`.
+- **Observable.** Each result says how long its migration held the write
+  lock, during which other writers wait.
+
+A migration's `Apply` must use only the transaction it is given: through
+`Table.WithTransaction(tx)` for typed rows, or `tx.Exec` for SQL (which is
+what `SQL(statements...)` does). Name tables in SQL with `QuoteIdent`. Never
+reuse or rename an ID once released.
+
+To adopt it for migrations that used to run on every start, give each an ID
+and pass it to `RunMigrations`: it runs once more, the first time it is
+recorded, which is safe because such a migration is already idempotent.
+`ExampleStore_RunMigrations` and
+[`examples/data-migration`](examples/data-migration) are runnable versions.
 
 ## License
 
